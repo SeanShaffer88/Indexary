@@ -2,12 +2,16 @@
 import hashlib
 import importlib.util
 from pathlib import Path
+import os
+import stat
 import struct
+import subprocess
 import sys
 import tempfile
 import threading
 import unittest
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 import zlib
 
 from indexary.visual_preview import (PreviewCancelled, PreviewError, png_dimensions,
@@ -65,6 +69,20 @@ class PreviewLogicTests(unittest.TestCase):
         with self.assertRaises(PreviewCancelled):
             render_pdf_page(Path('not-existent.pdf'), 'a'*64, 1, workspace=Path('.'), cancel=lambda:True)
 
+    def test_unc_refused_without_child(self):
+        with patch('indexary.visual_preview.subprocess.Popen') as spawn:
+            with self.assertRaisesRegex(PreviewError, 'local regular file'):
+                render_pdf_page(Path(r"\\not-a-real-server\shares\document.pdf"), 'a'*64, 1, workspace=Path('.'))
+            spawn.assert_not_called()
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows remote-drive classification')
+    def test_remote_drive_classification_refused_without_child(self):
+        import ctypes
+        with patch.object(ctypes.windll.kernel32, 'GetDriveTypeW', return_value=4), patch('indexary.visual_preview.subprocess.Popen') as spawn:
+            with self.assertRaisesRegex(PreviewError, 'local regular file'):
+                render_pdf_page(Path(r'Z:\synthetic.pdf'), 'a'*64, 1, workspace=Path('.'))
+            spawn.assert_not_called()
+
     def test_malformed_png_dimensions(self):
         with self.assertRaises(PreviewError):
             png_dimensions(b'not an image')
@@ -91,6 +109,54 @@ class RenderTests(unittest.TestCase):
         self.assertLessEqual(max(width,height),2400)
         self.assertEqual(self.pdf.read_bytes(), self.original)
         self.assertEqual(list(self.base.iterdir()), [self.pdf])
+
+    def test_reparse_source_refused_without_child(self):
+        original_lstat = Path.lstat
+        def fake_lstat(path, *args, **kwargs):
+            if path == self.pdf:
+                return SimpleNamespace(st_mode=stat.S_IFREG, st_file_attributes=0x400)
+            return original_lstat(path, *args, **kwargs)
+        with patch.object(Path, 'lstat', fake_lstat), patch('indexary.visual_preview.subprocess.Popen') as spawn:
+            with self.assertRaisesRegex(PreviewError, 'local regular file'):
+                self.render()
+            spawn.assert_not_called()
+
+    def test_opened_identity_and_regular_file_mismatch_refused(self):
+        from indexary.preview_worker import _snapshot
+        expected = self.pdf.lstat()
+        for mode, inode in ((stat.S_IFCHR, expected.st_ino), (stat.S_IFREG, expected.st_ino+1)):
+            with patch('indexary.preview_worker.os.fstat', return_value=SimpleNamespace(st_mode=mode, st_dev=expected.st_dev,
+                    st_ino=inode, st_size=expected.st_size, st_mtime_ns=expected.st_mtime_ns)):
+                with self.assertRaisesRegex(PreviewError, 'changed or was replaced'):
+                    _snapshot(self.pdf, self.digest)
+
+    def test_malformed_and_encrypted_pdf_refused(self):
+        bad=self.base/'bad.pdf'
+        bad.write_bytes(b'%PDF-1.7\nnot a usable PDF\n%%EOF')
+        from pypdf import PdfWriter
+        locked=self.base/'locked.pdf'
+        writer=PdfWriter(); writer.add_blank_page(300,200); writer.encrypt('synthetic-secret'); writer.write(locked)
+        for p in (bad, locked):
+            before=p.read_bytes()
+            with self.assertRaisesRegex(PreviewError, 'could not be rendered'):
+                render_pdf_page(p,hashlib.sha256(before).hexdigest(),1,workspace=self.base)
+            self.assertEqual(p.read_bytes(),before)
+
+    def test_cleanup_failure_preserves_cancellation_or_timeout(self):
+        child=MagicMock()
+        child.poll.return_value=None
+        child.kill.side_effect=OSError('synthetic kill failure')
+        with patch('indexary.visual_preview.subprocess.Popen',return_value=child):
+            cancel=MagicMock(side_effect=[False,True])
+            with self.assertRaisesRegex(PreviewCancelled, 'termination could not be confirmed'):
+                self.render(cancel=cancel)
+            child.kill.assert_called_once()
+        child=MagicMock();child.poll.return_value=None
+        child.wait.side_effect=subprocess.TimeoutExpired('synthetic',5)
+        with patch('indexary.visual_preview.subprocess.Popen',return_value=child), patch('indexary.visual_preview.time.monotonic',side_effect=[0,1]):
+            with self.assertRaisesRegex(PreviewError, 'timed out.*termination could not be confirmed'):
+                self.render(timeout=.15)
+            child.kill.assert_called_once();child.wait.assert_called_once_with(timeout=5)
 
     def test_stale_hash_rejected(self):
         self.pdf.write_bytes(self.original+b'\n% altered')

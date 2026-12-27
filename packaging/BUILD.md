@@ -65,7 +65,10 @@ frozen/package qualification is made by source-only tests.
 Preview reads exactly one SHA-256-verified snapshot, up to 64 MiB. It renders a
 static RGB page without interactive PDF actions or annotations, caps the image
 edge at 2400 pixels and child runtime at 20 seconds by default (60 maximum),
-and deletes temporary output. Rendering is optional, on-demand, not cached or
+and deletes temporary output. Local non-reparse checks and pre/post-open file
+identity are best-effort checks, not race-proof against a hostile filesystem.
+Cancellation reaps the direct child; termination uncertainty is reported.
+Rendering is optional, on-demand, not cached or
 submitted to an online service. The child process is isolated from the GUI,
 but is not a hardened malware sandbox; Windows native memory consumption is
 not a hard-capped security boundary. Plain/Office/archive records continue to

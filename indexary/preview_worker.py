@@ -6,6 +6,7 @@ import hashlib
 import math
 import os
 from pathlib import Path
+import stat
 import struct
 import sys
 import zlib
@@ -28,17 +29,35 @@ def _rgb_png(width: int, height: int, stride: int, pixels: bytes) -> bytes:
             + _chunk(b"IDAT", zlib.compress(filtered, level=3)) + _chunk(b"IEND", b""))
 
 
+def _identity(st: os.stat_result) -> tuple[int, int, int, int]:
+    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns
+
+
+def _ordinary(st: os.stat_result) -> bool:
+    return stat.S_ISREG(st.st_mode) and not (getattr(st, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400))
+
+
 def _snapshot(path: Path, digest: str) -> bytes:
     try:
         path = safe_open_target(path)
         if path.suffix.lower() != ".pdf":
             raise PreviewError("Rendered page preview is supported for PDF only.")
+        expected = path.lstat()
+        if not _ordinary(expected):
+            raise PreviewError("Original is not a supported local regular file.")
+        if expected.st_size > MAX_SOURCE:
+            raise PreviewError("Original exceeds the 64 MiB page-preview limit.")
         fd = os.open(path, os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0))
         with os.fdopen(fd, "rb") as stream:
-            st = os.fstat(stream.fileno())
-            if st.st_size > MAX_SOURCE:
-                raise PreviewError("Original exceeds the 64 MiB page-preview limit.")
+            opened = os.fstat(stream.fileno())
+            # Best-effort local identity check, not a race-proof adversarial filesystem
+            # sandbox. The renderer sees only bytes whose hash matches our index.
+            current = safe_open_target(path).lstat()
+            if not _ordinary(opened) or not _ordinary(current) or _identity(opened) != _identity(expected) or _identity(current) != _identity(expected):
+                raise PreviewError("Original changed or was replaced before previewing. Rescan it first.")
             data = stream.read(MAX_SOURCE + 1)
+            if _identity(os.fstat(stream.fileno())) != _identity(opened):
+                raise PreviewError("Original changed while reading. Rescan before previewing.")
     except (OSError, ValueError) as exc:
         if isinstance(exc, PreviewError):
             raise

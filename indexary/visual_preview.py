@@ -87,9 +87,12 @@ def render_pdf_page(path: Path, expected_sha256: str, page: int, *, workspace: P
         raise PreviewError("Rendered page preview is supported for PDF only.")
     command, cwd = _worker_command(path, expected_sha256, page, max_edge)
     with tempfile.TemporaryFile(mode="w+b", dir=workspace) as output:
-        proc = subprocess.Popen(command, cwd=cwd, stdin=subprocess.DEVNULL, stdout=output,
-                                stderr=subprocess.DEVNULL, shell=False,
-                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        try:
+            proc = subprocess.Popen(command, cwd=cwd, stdin=subprocess.DEVNULL, stdout=output,
+                                    stderr=subprocess.DEVNULL, shell=False,
+                                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        except OSError:
+            raise PreviewError("Could not start the offline page renderer.") from None
         try:
             deadline = time.monotonic() + timeout
             while proc.poll() is None:
@@ -114,9 +117,20 @@ def render_pdf_page(path: Path, expected_sha256: str, page: int, *, workspace: P
                 raise PreviewError(raw[6:].decode("utf-8", "replace"))
             raise PreviewError("The page renderer stopped unexpectedly. The extracted text is still available.")
         finally:
-            if proc.poll() is None:
-                proc.kill()
-                proc.wait(timeout=5)
+            # Reap our direct child only. An interrupted process must not mask the
+            # original cancellation/timeout with a raw subprocess exception.
+            pending = sys.exc_info()[1]
+            try:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=5)
+            except (OSError, subprocess.TimeoutExpired):
+                message = "Direct page-renderer termination could not be confirmed."
+                if isinstance(pending, PreviewCancelled):
+                    raise PreviewCancelled(f"Preview cancelled. {message}") from None
+                if isinstance(pending, PreviewError):
+                    raise PreviewError(f"{pending} {message}") from None
+                raise PreviewError(message) from None
 
 
 def search_summary(count: int, complete: bool, limit: int = 200) -> tuple[str, str]:
