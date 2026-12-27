@@ -84,6 +84,9 @@ def run(scratch: Path | None = None) -> int:
                 wait_for(root,lambda:not app.ocr_busy and app.current_doc is not None and eligible_ocr_pages(app.current_doc)==(1,),'explicit early cancel leaves prior extraction unchanged',errors,limit=110)
                 chooser.assert_called_once()
             assert 'OCR stopped' in app.scan_var.get()
+            assert not app.current_doc['metadata'].get('ocr_completed_pages')
+            assert not app.current_doc['metadata'].get('ocr_pages')
+            assert not any(s.get('kind')=='ocr_page' for s in app.current_doc['sections'])
             with patch('indexary.gui.choose_ocr_provider',return_value=config) as chooser:
                 app.ocr_button.invoke()
                 assert app.ocr_busy and app.action_busy
@@ -92,11 +95,28 @@ def run(scratch: Path | None = None) -> int:
             assert '1 page checked, 1 with recognized text' in app.scan_var.get()
             assert str(app.ocr_button.cget('state'))=='disabled'
             app.search_var.set('SYNTHETIC ARCHIVE 7362')
-            wait_for(root,lambda:app.current_doc is not None and app.selected is not None and app.selected.get('locator')=={'page':1} and '7362' in app.preview.get('1.0','end') and app.result_var.get().startswith('Search'),'recognized terms searchable at exact PDF page locator',errors)
+            wait_for(root,lambda:app.current_doc is not None and app.selected is not None and app.selected.get('locator')=={'page':1,'source':'ocr'} and '7362' in app.preview.get('1.0','end') and app.result_var.get().startswith('Search'),'recognized terms searchable at exact PDF page locator',errors)
             assert 'OCR-generated text' in app.extracted_label.cget('text')
             assert app.current_doc.get('stale') is False
-            assert any(s.get('kind')=='ocr_page' and s.get('locator')=={'page':1} and 'SYNTHETIC ARCHIVE 7362' in s.get('text','') for s in app.current_doc['sections'])
+            assert app.current_doc.get('status')=='partial'
+            assert app.current_doc['source']['sha256']==digest
+            provenance=app.current_doc['metadata']['ocr_pages']
+            assert len(provenance)==1
+            observed=provenance[0]
+            assert observed['page']==1 and observed['status']=='ok'
+            assert observed['source_sha256']==digest and observed['provider']=='tesseract-local'
+            assert observed['language']=='eng' and observed['version'] and observed['renderer']=='indexary-pdfium-preview-v1'
+            assert observed['truncated'] is False
+            # Provider provenance must match exact explicitly configured local files.
+            with config[0].open('rb') as exe:
+                assert hashlib.file_digest(exe,'sha256').hexdigest()==observed['executable_sha256']
+            with (config[1]/'eng.traineddata').open('rb') as model:
+                assert hashlib.file_digest(model,'sha256').hexdigest()==observed['model_sha256']
+            assert not any(s.get('kind')=='page' and str(s.get('text') or '').strip() for s in app.current_doc['sections'])
+            assert any(s.get('kind')=='ocr_page' and s.get('locator')=={'page':1,'source':'ocr'} and 'SYNTHETIC ARCHIVE 7362' in s.get('text','') for s in app.current_doc['sections'])
             assert hashlib.sha256(pdf.read_bytes()).hexdigest()==digest and pdf.read_bytes()==original
+            assert set(p.name for p in base.iterdir())=={pdf.name,'library'}
+            assert not any(p.is_file() and p.suffix.lower() in {'.png','.jpg','.jpeg','.ppm','.bmp','.tif','.tiff'} for p in base.rglob('*'))
             print('PASS real GUI explicit OCR, cancelled pass, search, provenance, exact locator, and original-preservation',flush=True)
         finally:
             if app.ocr_busy:
