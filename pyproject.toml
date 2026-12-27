@@ -11,6 +11,9 @@ requires-python = ">=3.11"
 license = {text = "MIT"}
 dependencies = ["pypdf==6.21.4"]
 
+[project.optional-dependencies]
+preview = ["pypdfium2==5.16.1"]
+
 [project.scripts]
 indexary = "indexary.cli:main"
 

@@ -9,10 +9,16 @@ parser = argparse.ArgumentParser(prog="Indexary")
 parser.add_argument("--library", type=Path, default=default_workspace())
 parser.add_argument("--self-test", nargs=2, metavar=("SCRATCH_DIRECTORY", "REPORT_FILE"), type=Path,
                     help="Run the development preview's synthetic GUI smoke test.")
+parser.add_argument("--self-test-preview", action="store_true", help="With --self-test, run the original-PDF-page smoke test instead.")
 args = parser.parse_args()
+if args.self_test_preview and not args.self_test:
+    parser.error("--self-test-preview requires --self-test")
 if args.self_test:
     scratch, report = args.self_test
-    from indexary.gui_smoke import run
+    if args.self_test_preview:
+        from indexary.gui_preview_smoke import run
+    else:
+        from indexary.gui_smoke import run
     with report.open("x", encoding="utf-8") as output:
         with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
             try:

@@ -4,6 +4,9 @@ import sys
 from pathlib import Path
 
 def main() -> int:
+    if len(sys.argv) > 1 and sys.argv[1] == "--preview":
+        from .preview_worker import main as preview_main
+        return preview_main(sys.argv[2:])
     if len(sys.argv) != 2:
         return 2
     # Unix caps; Windows process is separately time-bounded by its parent.

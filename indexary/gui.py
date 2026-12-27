@@ -17,6 +17,9 @@ import tkinter as tk
 from tkinter import filedialog, font, messagebox, ttk
 from typing import Any, Callable, Mapping
 
+from .visual_preview import preview_page, search_summary
+from .preview_dialog import PagePreviewDialog
+
 from .gui_logic import (OPENABLE, PALETTES, choose_preview, format_locator,
                         format_name, highlight_spans, one_line, readable_text,
                         safe_open_target, scan_summary, section_title, status_name)
@@ -99,6 +102,7 @@ class IndexaryWindow:
         self.selected: dict | None = None
         self.current_doc: Mapping[str, Any] | None = None
         self.preview_sections: list[Mapping[str, Any]] = []
+        self.visual_dialog: PagePreviewDialog | None = None
         self.cached_counts: dict[str, int] = {}
         self.initialized = False
         self.filters_visible = True
@@ -240,7 +244,7 @@ class IndexaryWindow:
         self.inspector_canvas.configure(yscrollcommand=outer_scroll.set)
         self.inspector_content = ttk.Frame(self.inspector_canvas, style="Panel.TFrame", padding=(0, 0, 3, 0))
         self.inspector_content.columnconfigure(0, weight=1)
-        self.inspector_content.rowconfigure(6, weight=1)
+        self.inspector_content.rowconfigure(8, weight=1)
         self.inspector_window = self.inspector_canvas.create_window(0, 0, window=self.inspector_content, anchor="nw")
         self.inspector_canvas.bind("<Configure>", self._queue_inspector_layout)
         self.inspector_content.bind("<Configure>", self._queue_inspector_layout)
@@ -259,8 +263,12 @@ class IndexaryWindow:
         self.section_box = ttk.Combobox(self.inspector_content, textvariable=self.section_var, state="disabled")
         self.section_box.grid(row=5, column=0, sticky="ew", pady=(0, 8))
         self.section_box.bind("<<ComboboxSelected>>", self._display_section)
+        self.page_button = ttk.Button(self.inspector_content, text="View original PDF page", command=self._open_page_preview, state="disabled")
+        self.page_button.grid(row=6, column=0, sticky="ew", pady=(0, 6))
+        self.extracted_label = ttk.Label(self.inspector_content, text="Extracted text (not original layout)", style="PanelMuted.TLabel", wraplength=250)
+        self.extracted_label.grid(row=7, column=0, sticky="ew", pady=(0, 4))
         text_frame = ttk.Frame(self.inspector_content, style="Panel.TFrame")
-        text_frame.grid(row=6, column=0, sticky="nsew")
+        text_frame.grid(row=8, column=0, sticky="nsew")
         text_frame.columnconfigure(0, weight=1)
         text_frame.rowconfigure(0, weight=1)
         self.preview = tk.Text(text_frame, font=self.body_font, wrap="word", width=32, height=6,
@@ -283,7 +291,7 @@ class IndexaryWindow:
         self.remove_button.grid(row=1, column=1, sticky="ew", pady=(6, 0), padx=(3, 0))
         self.include_path = ttk.Checkbutton(a, text="Include source path + metadata", variable=self.include_path_var, state="disabled", style="Panel.TCheckbutton")
         self.include_path.grid(row=2, column=0, columnspan=2, sticky="w", pady=(6, 0))
-        for widget in (self.inspector_path, self.section_box, self.preview):
+        for widget in (self.inspector_path, self.section_box, self.page_button, self.preview):
             widget.bind("<FocusIn>", self._scroll_inspector_focus, add="+")
         self.panes.add(self.sidebar, weight=0)
         self.panes.add(self.center, weight=3)
@@ -326,6 +334,8 @@ class IndexaryWindow:
         s.configure("Treeview.Heading", font=self.heading_font, background=p["bg"], foreground=p["text"], padding=(5, 6))
         s.configure("Horizontal.TProgressbar", background=p["accent"], troughcolor=p["field"], bordercolor=p["border"])
         self.inspector_canvas.configure(background=p["panel"])
+        if self.visual_dialog is not None:
+            self.visual_dialog.canvas.configure(background=p["field"], highlightbackground=p["border"], highlightcolor=p["focus"])
         self.filter_list.configure(background=p["field"], foreground=p["text"], selectbackground=p["selected"], selectforeground=p["selected_text"], highlightbackground=p["border"], highlightcolor=p["focus"])
         self.preview.configure(background=p["field"], foreground=p["text"], selectbackground=p["selected"], selectforeground=p["selected_text"], highlightbackground=p["border"], highlightcolor=p["focus"], insertbackground=p["text"])
         self.preview.tag_configure("match", background=p["hit"], foreground=p["hit_text"])
@@ -429,7 +439,7 @@ class IndexaryWindow:
         width = max(1, self.inspector_canvas.winfo_width())
         available = max(1, self.inspector_canvas.winfo_height())
         wrap = max(80, width - 8)
-        for label in (self.inspector_title, self.inspector_location, self.inspector_info):
+        for label in (self.inspector_title, self.inspector_location, self.inspector_info, self.extracted_label):
             if int(label.cget("wraplength")) != wrap:
                 label.configure(wraplength=wrap)
         # Stretch the passage at generous heights; otherwise expose the entire
@@ -514,23 +524,27 @@ class IndexaryWindow:
         generation = self.search_generation
         reconcile = not self.initialized
         self.status_var.set("Searching…" if query_text else "Reading local index…")
-        def read() -> tuple[list[dict], dict[str, int] | None, int, str]:
+        def read() -> tuple[list[dict], dict[str, int] | None, int, str, bool]:
             from .library import Library
             with Library(self.workspace, reconcile=reconcile) as library:
                 if query_text:
+                    if hasattr(library, "search_with_status"):
+                        response = library.search_with_status(query_text, fmt=fmt, limit=200)
+                        hits = response["results"]
+                        return hits, None, len(hits), query_text, response["complete"]
                     hits = library.search(query_text, fmt=fmt, limit=200)
-                    return hits, None, len(hits), query_text
+                    return hits, None, len(hits), query_text, False
                 docs = library.list_documents()
                 counts: dict[str, int] = {"": len(docs)}
                 for row in docs:
                     k = str(row.get("format", "")).lower().lstrip(".")
                     counts[k] = counts.get(k, 0)+1
                 subset = [r for r in docs if not fmt or str(r.get("format","" )).lower().lstrip(".") == fmt]
-                return subset[:1000], counts, len(subset), ""
+                return subset[:1000], counts, len(subset), "", True
         self.query_worker.submit("query", generation, read)
 
-    def _render_rows(self, payload: tuple[list[dict],dict[str,int]|None,int,str]) -> None:
-        docs, counts, total, query_text = payload
+    def _render_rows(self, payload: tuple[list[dict],dict[str,int]|None,int,str,bool]) -> None:
+        docs, counts, total, query_text, complete = payload
         self.initialized = True
         if counts is not None:
             self.cached_counts = counts
@@ -552,8 +566,9 @@ class IndexaryWindow:
             if previous and row.get("id") == previous.get("id") and row.get("locator") == previous.get("locator"):
                 new_sel = iid
         if query_text:
-            self.result_var.set(f"Search — {'first ' if total >= 200 else ''}{total:,} matches")
-            self.status_var.set("No matching text. Try a different search or check extraction status." if not total else f"{total:,} {'shown (limit 200)' if total >= 200 else 'matches'}")
+            heading, detail = search_summary(total, complete)
+            self.result_var.set(heading)
+            self.status_var.set(detail)
         else:
             self.result_var.set(f"Library — {total:,} documents")
             self.status_var.set("Choose files or folders to build your library." if not total and not self.cached_counts.get("") else f"Showing {len(docs):,} of {total:,} records" if len(docs) < total else f"{total:,} records")
@@ -577,6 +592,7 @@ class IndexaryWindow:
         self.preview.yview_moveto(0.0)
 
     def _reset_details(self, title: str = "No selection") -> None:
+        self._close_page_preview()
         self.detail_generation += 1
         self.selected = None
         self.current_doc = None
@@ -599,6 +615,7 @@ class IndexaryWindow:
             return
         if self.selected is row:
             return
+        self._close_page_preview()
         self.selected = row
         self.include_path_var.set(False)
         self.current_doc = None
@@ -664,8 +681,40 @@ class IndexaryWindow:
         if not 0 <= i < len(self.preview_sections):
             return
         section = self.preview_sections[i]
+        self._close_page_preview()
         self.location_var.set(format_locator(section.get("locator")) or section_title(section))
         self._set_preview(section.get("text") or "No extracted text in this section.")
+        self._update_page_button()
+
+    def _selected_page(self) -> int | None:
+        i = self.section_box.current()
+        locator = self.preview_sections[i].get("locator", {}) if 0 <= i < len(self.preview_sections) else None
+        if 0 <= i < len(self.preview_sections) and locator is None:
+            return None
+        return preview_page(self.current_doc, locator)
+
+    def _update_page_button(self) -> None:
+        page = self._selected_page()
+        self.page_button.configure(text=f"View PDF page {page}" if page is not None else "View original PDF page",
+                                   state="normal" if page is not None and not self.closing else "disabled")
+
+    def _close_page_preview(self) -> None:
+        if self.visual_dialog is not None:
+            self.visual_dialog.close()
+            self.visual_dialog = None
+
+    def _open_page_preview(self) -> None:
+        page = self._selected_page()
+        if page is None or self.current_doc is None or self.closing:
+            return
+        self._close_page_preview()
+        source = self.current_doc["source"]
+        metadata = self.current_doc.get("metadata")
+        count = metadata.get("page_count") if isinstance(metadata, Mapping) else None
+        palette = PALETTES.get(self.theme_var.get(), PALETTES["Light"])
+        self.visual_dialog = PagePreviewDialog(self.root, self.workspace, Path(source["path"]), source["sha256"], page,
+            count if type(count) is int and count > 0 else None, lambda: setattr(self, "visual_dialog", None),
+            palette["field"], str(source.get("name", "PDF")))
 
     def _document_path(self) -> str:
         if self.current_doc:
@@ -675,6 +724,7 @@ class IndexaryWindow:
         return str(self.selected.get("path") or "") if self.selected else ""
 
     def _update_action_states(self) -> None:
+        self._update_page_button()
         chosen = self.selected is not None and self.current_doc is not None
         path = self._document_path()
         stale = bool(self.current_doc and self.current_doc.get("stale"))
@@ -851,6 +901,7 @@ class IndexaryWindow:
         if self.scan_busy and not messagebox.askyesno("Stop scan and close?","Cancel the active scan and close when the current file finishes? Already indexed records stay saved.",parent=self.root):
             return
         self.closing=True
+        self._close_page_preview()
         if self.scan_busy:
             self._cancel_scan()
         if not self.scan_busy and not self.action_busy:

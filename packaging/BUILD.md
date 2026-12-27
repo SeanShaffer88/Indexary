@@ -32,3 +32,51 @@ The packaged CLI can be tested against synthetic PDF, TXT, CSV as documented.
 
 Recheck every dependency notice before public distribution; this is an unsigned
 private development preview, not a stable installer.
+
+## Optional PDF page viewer (next development version)
+
+Source users may explicitly install the `preview` extra in their project-local
+Python environment. Do not install globally. The indexed text inspector remains
+usable without it; attempts to view original PDF pages show an explicit missing
+renderer message. No dependency is downloaded by the installed application.
+
+Official PyPI `pypdfium2` 5.16.1 Windows x86-64 wheel (Python 3, ABI none):
+https://pypi.org/project/pypdfium2/5.16.1/
+
+- File: `pypdfium2-5.16.1-py3-none-win_amd64.whl`, 4,294,249 bytes.
+- SHA-256: `90e3484ee3eec10daddf2d1509e7d7bd06e845437b76941e870720633df13391`.
+- Official code: https://github.com/pypdfium2-team/pypdfium2
+- The Python binding is Apache-2.0 / BSD-3-Clause. PDFium and all included
+  third-party dependency notices must accompany redistributions; preserve the
+  entire wheel `pypdfium2-5.16.1.dist-info/licenses/` tree, including
+  `BUILD_LICENSES/`. Do not relabel those licenses as MIT. PDFium project:
+  https://pdfium.googlesource.com/pdfium/+/refs/heads/main/LICENSE
+
+The renderer is invoked by the existing worker executable only when a page is
+requested. For the Windows onedir worker build, stage the verified wheel in the
+isolated DEPS directory and add `--collect-all pypdfium2 --collect-all
+pypdfium2_raw --copy-metadata pypdfium2`. Include all original license files
+again in the distributable notices. The GUI and CLI themselves do not import
+PDFium. No PIL dependency is needed for PNG encoding. Verify the final worker
+includes its PDFium DLL, version metadata and dependency license tree, and test
+its exact frozen `--preview` route on Windows before a release. No claim of
+frozen/package qualification is made by source-only tests.
+
+Preview reads exactly one SHA-256-verified snapshot, up to 64 MiB. It renders a
+static RGB page without interactive PDF actions or annotations, caps the image
+edge at 2400 pixels and child runtime at 20 seconds by default (60 maximum),
+and deletes temporary output. Rendering is optional, on-demand, not cached or
+submitted to an online service. The child process is isolated from the GUI,
+but is not a hardened malware sandbox; Windows native memory consumption is
+not a hard-capped security boundary. Plain/Office/archive records continue to
+show extracted text and locator, not a falsely reconstructed page layout.
+
+For actual graphical verification after the normal GUI smoke, run the separate
+synthetic two-color PDF test with exact source text locators:
+
+    python -m indexary.gui_preview_smoke --scratch E:\DevWork
+    Indexary.exe --self-test E:\DevWork NEW_REPORT_FILE --self-test-preview
+
+This opt-in test requires the renderer in the worker distribution. It checks
+page two from search, page one navigation, pixel content via Tk, zoom, stale
+hash rejection, and plain-text fallback. Do not run on a user's occupied desktop.
