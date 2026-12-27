@@ -42,7 +42,7 @@ class OcrLibraryTests(unittest.TestCase):
         def provenance(page, status):
             return {"page":page,"status":status,"provider":"tesseract","version":"fixture","language":"eng",
                     "executable_sha256":"a"*64,"model_sha256":"b"*64,"source_sha256":self.sha,
-                    "renderer":"fixture","truncated":False}
+                    "renderer":"fixture","renderer_version":"fixture","truncated":False}
         result["metadata"]["ocr_pages"] = [provenance(2,"ok"),provenance(3,"no_text")]
         result["metadata"]["ocr_completed_pages"] = [2,3]
         return result

@@ -824,7 +824,7 @@ class Library:
     @staticmethod
     def _validate_ocr_addition(before: dict, after: dict, source_sha: str) -> None:
         """Reject accidental replacement, duplicate pages, or unbounded provenance."""
-        from .ocr_pdf import MAX_OCR_PAGES
+        from .ocr_pdf import MAX_PASS_PAGES
         old_sections, new_sections = before["sections"], after["sections"]
         if new_sections[:len(old_sections)] != old_sections:
             raise ValueError("OCR attempted to replace indexed text")
@@ -848,7 +848,7 @@ class Library:
                 or len(all_provenance) != len(complete) or len(provenance) != len(prior)):
             raise ValueError("OCR attempted to replace prior page provenance")
         pages = complete[len(prior):]
-        if (len(pages) > MAX_OCR_PAGES or any(type(p) is not int for p in complete)
+        if (len(pages) > MAX_PASS_PAGES or any(type(p) is not int for p in complete)
                 or len(set(complete)) != len(complete) or not set(complete) <= missing):
             raise ValueError("Invalid OCR page coverage")
         occupied = {section["locator"].get("page") for section in old_sections
@@ -857,7 +857,7 @@ class Library:
             raise ValueError("OCR attempted to replace a native text page")
         expected_text_pages = []
         required = {"page", "status", "provider", "version", "language", "executable_sha256",
-                    "model_sha256", "source_sha256", "renderer", "truncated"}
+                    "model_sha256", "source_sha256", "renderer", "renderer_version", "truncated"}
         for page, receipt in zip(pages, all_provenance[len(provenance):]):
             if (not isinstance(receipt, dict) or set(receipt) != required or receipt["page"] != page
                     or receipt["status"] not in {"ok", "no_text"} or receipt["source_sha256"] != source_sha
@@ -869,6 +869,9 @@ class Library:
             for name in ("provider", "version", "language", "renderer"):
                 if not isinstance(receipt[name], str) or not 0 < len(receipt[name]) <= 256:
                     raise ValueError("Invalid OCR provider provenance")
+            renderer_version = receipt["renderer_version"]
+            if renderer_version is not None and (not isinstance(renderer_version, str) or not 0 < len(renderer_version) <= 64):
+                raise ValueError("Invalid OCR renderer version")
             if receipt["status"] == "ok":
                 expected_text_pages.append(page)
         appended = new_sections[len(old_sections):]
