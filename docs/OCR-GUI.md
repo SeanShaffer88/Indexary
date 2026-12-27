@@ -38,3 +38,18 @@ eligibility, recognized versus native labeling, changed-record refusal and
 no provider invocation after cancelled setup. This is source-state evidence,
 not native visual/keyboard or packaged OCR qualification; those require the
 integrated worker and a controlled synthetic image-only PDF on Windows.
+
+Native smoke on an approved graphical test lane:
+
+    $env:INDEXARY_TEST_TESSERACT='C:\Program Files\Tesseract-OCR\tesseract.exe'
+    $env:INDEXARY_TEST_TESSDATA='C:\Program Files\Tesseract-OCR\tessdata'
+    python -m indexary.gui_ocr_smoke --scratch E:\DevWork
+    Indexary.exe --self-test E:\DevWork NEW_REPORT_FILE --self-test-ocr
+
+The separate opt-in smoke paints a synthetic image-only PDF from invented
+text, checks that its raster text is not searchable before deliberate OCR,
+starts and immediately cancels one pass, starts another explicit pass, checks
+canonical OCR provenance and exact search/page locator, and verifies unchanged
+original bytes. Only the configuration-dialog return is substituted. No user
+files or desktop pixels are captured. It does not claim physical user
+acceptance or cancellation during an already-running OCR executable.

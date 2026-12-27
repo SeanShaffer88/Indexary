@@ -83,7 +83,7 @@ def ocr_pass_summary(before: tuple[int, ...], result: Mapping[str, Any]) -> str:
                     recognized.add(locator['page'])
     changed = len(recognized & newly_done)
     remaining = len(eligible_ocr_pages(result))
-    return (f"OCR pass finished: {len(newly_done)} pages checked, {changed} with recognized text; "
+    return (f"OCR pass finished: {len(newly_done)} {'page' if len(newly_done)==1 else 'pages'} checked, {changed} with recognized text; "
             f"{remaining} eligible pages remain. " + ("Recognized text is searchable." if changed else "No new searchable text."))
 
 
