@@ -8,10 +8,12 @@ The process is time and I/O bounded, not a security sandbox or memory quota.
 from __future__ import annotations
 
 import hashlib
+import ctypes
 import math
 import os
 import re
 import struct
+import stat
 import subprocess
 import threading
 import time
@@ -49,12 +51,105 @@ class OCRCapability:
     warning: str = ""
 
 
-def _sha256(path: Path) -> str:
+def _ordinary_local_path(path: Path) -> bool:
+    """Lexical Windows path admission without probing a potentially remote path."""
+    # Windows-first qualification. Refuse unsupported platform filesystem
+    # semantics instead of claiming a remote POSIX mount is offline.
+    if os.name != "nt":
+        return False
+    if not re.fullmatch(r"[A-Za-z]:", path.drive) or path.root != "\\":
+        return False
+    for part in path.parts[1:]:
+        if (part in (".", "..") or part.endswith((".", " ")) or
+                re.search(r'[:<>|"\x00-\x1f?*]', part) or
+                re.match(r"(?i)^(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|COM[1-9\u00b9\u00b2\u00b3]|LPT[1-9\u00b9\u00b2\u00b3])(?:\.|$)", part)):
+            return False
+    return True
+
+
+def _drive_is_local(root: str) -> bool:
+    # GetDriveTypeW asks Windows for the drive category; do not stat a mapped
+    # remote/unknown drive or UNC path. Only fixed/removable local volumes.
+    try:
+        kernel = ctypes.windll.kernel32
+        if kernel.GetDriveTypeW(root) not in (2, 3):
+            return False
+        # Reject SUBST/DOS aliases and redirectors even if their drive type
+        # claims fixed. Admit ordinary disk-volume drive letters only.
+        target = ctypes.create_unicode_buffer(4096)
+        if not kernel.QueryDosDeviceW(root[:2], target, len(target)):
+            return False
+        return bool(re.fullmatch(r"\\Device\\HarddiskVolume[0-9]+", target.value, re.I))
+    except (AttributeError, OSError):
+        return False
+
+
+def _local_component_stat(path: Path) -> os.stat_result:
+    # GetFileAttributesW returns a reparse point's attribute bit before
+    # lstat; Windows may resolve non-name-surrogate reparse types in lstat.
+    attributes = ctypes.windll.kernel32.GetFileAttributesW(str(path))
+    if attributes in (-1, 0xFFFFFFFF) or attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        raise OSError("OCR configuration contains an unavailable or reparse component.")
+    return os.lstat(path)
+
+
+def _local_stat(path: Path, *, directory: bool = False) -> os.stat_result:
+    if not _ordinary_local_path(path) or not _drive_is_local(path.anchor):
+        raise OSError("OCR configuration is not an admitted local drive path.")
+    # Inspect each component without following its reparse point. This includes
+    # directory junctions, symlinks, mount points, and placeholder endpoints.
+    current = Path(path.anchor)
+    metadata = _local_component_stat(current)
+    for part in path.parts[1:]:
+        if (not stat.S_ISDIR(metadata.st_mode) or stat.S_ISLNK(metadata.st_mode) or
+                getattr(metadata, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+            raise OSError("OCR configuration contains a nonlocal/reparse component.")
+        current = current / part
+        metadata = _local_component_stat(current)
+    if (stat.S_ISLNK(metadata.st_mode) or
+            getattr(metadata, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+        raise OSError("OCR configuration contains a reparse endpoint.")
+    if directory:
+        if not stat.S_ISDIR(metadata.st_mode):
+            raise OSError("OCR model directory is not a directory.")
+    elif not stat.S_ISREG(metadata.st_mode) or not 0 < metadata.st_size <= MAX_TOOL_BYTES:
+        raise OSError("OCR file is not a bounded regular file.")
+    return metadata
+
+
+def _file_identity(metadata: os.stat_result) -> tuple[int, ...]:
+    return (metadata.st_dev, metadata.st_ino, metadata.st_size,
+            metadata.st_mtime_ns, metadata.st_ctime_ns)
+
+
+@dataclass(frozen=True)
+class _Fingerprint:
+    identity: tuple[int, ...]
+    sha256: str
+
+
+def _fingerprint(path: Path) -> _Fingerprint:
+    metadata = _local_stat(path)
+    expected = _file_identity(metadata)
     digest = hashlib.sha256()
+    count = 0
     with path.open("rb") as source:
-        while chunk := source.read(64 * 1024):
+        handle_identity = _file_identity(os.fstat(source.fileno()))
+        # Windows lstat and fstat can expose different ctime meanings (change
+        # versus creation). Compare device/inode/size/mtime across APIs and
+        # each API's full identity against itself before/after.
+        if handle_identity[:4] != expected[:4]:
+            raise OSError("OCR file changed before reading.")
+        while chunk := source.read(min(64 * 1024, MAX_TOOL_BYTES - count + 1)):
+            count += len(chunk)
+            if count > MAX_TOOL_BYTES:
+                raise OSError("OCR file grew beyond its byte limit.")
             digest.update(chunk)
-    return digest.hexdigest()
+        if count != metadata.st_size or _file_identity(os.fstat(source.fileno())) != handle_identity:
+            raise OSError("OCR file changed while reading.")
+    if _file_identity(_local_stat(path)) != expected:
+        raise OSError("OCR file changed after reading.")
+    return _Fingerprint(expected, digest.hexdigest())
 
 
 def _validated_png(data: bytes) -> bytes:
@@ -71,6 +166,9 @@ def _validated_png(data: bytes) -> bytes:
     pos = len(PNG_SIGNATURE)
     chunks = 0
     seen_header = seen_pixels = seen_end = False
+    seen_palette = seen_transparency = idat_finished = False
+    palette_entries = 0
+    color = depth = -1
     clean = bytearray(PNG_SIGNATURE)
     view = memoryview(data)
     while pos + 12 <= len(data):
@@ -87,6 +185,8 @@ def _validated_png(data: bytes) -> bytes:
             raise ValueError("PNG chunk has invalid checksum.")
         if chunks == 1 and kind != b"IHDR":
             raise ValueError("PNG has no leading header.")
+        if seen_pixels and kind != b"IDAT":
+            idat_finished = True
         if kind == b"IHDR":
             if seen_header or length != 13:
                 raise ValueError("PNG header is invalid.")
@@ -99,7 +199,23 @@ def _validated_png(data: bytes) -> bytes:
             if depth not in valid_depths.get(color, ()) or compression or filt or interlace not in (0, 1):
                 raise ValueError("PNG pixel format is invalid.")
             seen_header = True
+        elif kind == b"PLTE":
+            if (seen_palette or seen_pixels or seen_transparency or color in (0, 4)
+                    or not 3 <= length <= 768 or length % 3):
+                raise ValueError("PNG palette is invalid.")
+            palette_entries = length // 3
+            if color == 3 and palette_entries > (1 << depth):
+                raise ValueError("PNG palette exceeds indexed color depth.")
+            seen_palette = True
+        elif kind == b"tRNS":
+            valid = ((color == 0 and length == 2) or (color == 2 and length == 6)
+                     or (color == 3 and seen_palette and 1 <= length <= palette_entries))
+            if seen_transparency or seen_pixels or not valid:
+                raise ValueError("PNG transparency is invalid.")
+            seen_transparency = True
         elif kind == b"IDAT":
+            if idat_finished or (color == 3 and not seen_palette):
+                raise ValueError("PNG pixel chunks or palette order is invalid.")
             seen_pixels = True
         elif kind == b"IEND":
             if length or not seen_pixels or end != len(data):
@@ -238,42 +354,74 @@ class TesseractOCR:
         self.tessdata = Path(tessdata)
         if not self.executable.is_absolute() or not self.tessdata.is_absolute():
             raise ValueError("OCR needs explicitly configured absolute paths.")
-        if not re.fullmatch(r"[A-Za-z0-9_]{1,32}", language) or language == "osd":
+        if os.name == "nt" and (not _ordinary_local_path(self.executable)
+                                or not _ordinary_local_path(self.tessdata)
+                                or self.executable.suffix.casefold() != ".exe"):
+            raise ValueError("OCR needs ordinary local drive paths and a .exe engine.")
+        if not re.fullmatch(r"[A-Za-z0-9_]{1,32}", language) or language.casefold() == "osd":
             raise ValueError("OCR needs one valid installed recognition language.")
         self.language = language
         self.model = self.tessdata / (language + ".traineddata")
+        self._session: tuple[_Fingerprint, _Fingerprint] | None = None
+        self._version = ""
+        self._invalid = False
 
-    def _present(self) -> bool:
+    def _snapshot(self) -> tuple[_Fingerprint, _Fingerprint]:
+        _local_stat(self.tessdata, directory=True)
+        return _fingerprint(self.executable), _fingerprint(self.model)
+
+    def _unchanged(self) -> bool:
         try:
-            return (self.executable.is_file() and self.tessdata.is_dir() and self.model.is_file()
-                    and 0 < self.executable.stat().st_size <= MAX_TOOL_BYTES
-                    and 0 < self.model.stat().st_size <= MAX_TOOL_BYTES)
+            return self._session is not None and self._snapshot() == self._session
         except OSError:
             return False
 
+    def _unavailable(self, message: str) -> OCRCapability:
+        return OCRCapability(False, language=self.language, warning=message)
+
     def capability(self) -> OCRCapability:
-        """Identify the configured local engine/model, not other installations."""
-        if not self._present():
-            return OCRCapability(False, language=self.language,
-                                 warning="Configured OCR engine or language model is unavailable.")
-        status, output = _run_bounded([str(self.executable), "--version"], data=b"", timeout=5.0)
-        version = output.decode("utf-8", "replace").splitlines()
-        if status != "ok" or not version or not re.match(r"^tesseract\s+v?5\.", version[0], re.I):
-            return OCRCapability(False, language=self.language, warning="Configured OCR engine did not report Tesseract 5.")
-        try:
-            return OCRCapability(True, version[0][:128], _sha256(self.executable),
-                                 _sha256(self.model), self.language)
-        except OSError:
-            return OCRCapability(False, language=self.language, warning="OCR engine/model provenance unavailable.")
+        """Pin one session's actual local engine/model bytes and identities.
+
+        A new provider instance must explicitly establish a new session after
+        either file changes. Rechecking provenance does not bless changed bytes.
+        """
+        if self._invalid:
+            return self._unavailable("OCR engine/model session changed; configure a new session.")
+        if self._session is not None:
+            if not self._unchanged():
+                self._invalid = True
+                return self._unavailable("OCR engine/model session changed; configure a new session.")
+        else:
+            try:
+                candidate = self._snapshot()
+            except OSError:
+                return self._unavailable("Configured local OCR engine or model is unavailable or not admitted.")
+            status, output = _run_bounded([str(self.executable), "--version"], data=b"", timeout=5.0)
+            version = output.decode("utf-8", "replace").splitlines()
+            if status != "ok" or not version or not re.match(r"^tesseract\s+v?5\.", version[0], re.I):
+                return self._unavailable("Configured OCR engine did not report Tesseract 5.")
+            self._session = candidate
+            self._version = version[0][:128]
+            if not self._unchanged():
+                self._invalid = True
+                return self._unavailable("OCR engine/model changed during capability verification.")
+        assert self._session is not None
+        return OCRCapability(True, self._version, self._session[0].sha256,
+                             self._session[1].sha256, self.language)
 
     def recognize_png(self, png: bytes, *, timeout: float = MAX_TIMEOUT,
                       cancel: Callable[[], bool] | None = None) -> OCRResult:
-        if not self._present():
-            return OCRResult("unavailable", warning="Configured OCR engine or language model is unavailable.")
+        if cancel is not None and cancel():
+            return OCRResult("cancelled", warning="OCR was cancelled.")
+        if self._invalid:
+            return OCRResult("unavailable", warning="OCR engine/model session changed; configure a new session.")
         try:
             sanitized = _validated_png(png)
         except ValueError as error:
             return OCRResult("invalid_image", warning=str(error))
+        capability = self.capability()
+        if not capability.available:
+            return OCRResult("unavailable", warning=capability.warning)
         # The Tesseract 5 CLI reads exactly this one PNG from stdin and writes
         # UTF-8 plain text to stdout; no filesystem path from the document.
         status, output = _run_bounded(
@@ -281,6 +429,9 @@ class TesseractOCR:
              "-l", self.language, "--psm", "3", "--dpi", "200"],
             data=sanitized, timeout=timeout, cancel=cancel
         )
+        if not self._unchanged():
+            self._invalid = True
+            return OCRResult("unavailable", warning="OCR engine/model changed during recognition; result discarded.")
         if status != "ok":
             messages = {
                 "timeout": "OCR did not finish within the page time limit.",

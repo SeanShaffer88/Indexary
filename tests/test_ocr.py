@@ -1,5 +1,8 @@
 """Synthetic provider tests; native engine test is explicit opt-in."""
 import hashlib
+import io
+import stat
+from types import SimpleNamespace
 import os
 import struct
 import subprocess
@@ -27,6 +30,7 @@ def png(width=16, height=16, metadata=b""):
             + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))
 
 
+@unittest.skipUnless(os.name == "nt", "Local Windows provider admission.")
 class OcrTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -38,13 +42,15 @@ class OcrTests(unittest.TestCase):
         self.models.mkdir()
         (self.models / "eng.traineddata").write_bytes(b"synthetic trained data placeholder")
         self.provider = ocr.TesseractOCR(self.engine, self.models)
+        with patch.object(ocr, "_run_bounded", return_value=("ok", b"tesseract v5.4.0\n")):
+            self.assertTrue(self.provider.capability().available)
 
     def test_explicit_paths_and_single_model(self):
         with self.assertRaises(ValueError):
             ocr.TesseractOCR(Path("tesseract"), self.models)
         with self.assertRaises(ValueError):
             ocr.TesseractOCR(self.engine, Path("tessdata"))
-        for lang in ("../eng", "eng+osd", "osd", ""):
+        for lang in ("../eng", "eng+osd", "osd", "OSD", ""):
             with self.assertRaises(ValueError):
                 ocr.TesseractOCR(self.engine, self.models, lang)
 
@@ -60,6 +66,9 @@ class OcrTests(unittest.TestCase):
             b"not a png", png()[:-1], png() + b"trailing", png(4097, 1),
             png(4000, 4000), ocr.PNG_SIGNATURE + chunk(b"IEND", b""),
             png()[:-12] + chunk(b"acTL", b"12345678") + chunk(b"IEND", b""),
+            png()[:33] + chunk(b"PLTE", b"xyz") + png()[33:],
+            png()[:33] + chunk(b"tRNS", b"x") + png()[33:],
+            png()[:-12] + chunk(b"tEXt", b"metadata") + chunk(b"IDAT", b"") + chunk(b"IEND", b""),
         ]
         broken = bytearray(png())
         broken[30] ^= 1
@@ -101,8 +110,115 @@ class OcrTests(unittest.TestCase):
         self.assertEqual(cap.executable_sha256, hashlib.sha256(self.engine.read_bytes()).hexdigest())
         self.assertEqual(cap.model_sha256, hashlib.sha256((self.models / "eng.traineddata").read_bytes()).hexdigest())
         with patch.object(ocr, "_run_bounded", return_value=("ok", b"unrelated engine")):
-            self.assertFalse(self.provider.capability().available)
+            self.assertFalse(ocr.TesseractOCR(self.engine, self.models).capability().available)
 
+
+    def test_remote_device_suffix_and_alias_refused_before_filesystem(self):
+        unsafe = [
+            Path(r"\\server\share\tesseract.exe"),
+            Path(r"\\?\C:\tools\tesseract.exe"),
+            Path(r"\\.\C:\tools\tesseract.exe"),
+            Path(r"C:\tools\tesseract.cmd"),
+            Path(r"C:\tools\tesseract.bat"),
+            Path(r"C:\tools\tesseract.exe:stream"),
+            Path(r"C:\tools\..\tesseract.exe"),
+            Path(r"C:\tools\NUL.exe"),
+        ]
+        with patch.object(ocr.os, "lstat") as inspect, patch.object(ocr, "_run_bounded") as run:
+            for path in unsafe:
+                with self.subTest(path=str(path)), self.assertRaises(ValueError):
+                    ocr.TesseractOCR(path, self.models)
+            with self.assertRaises(ValueError):
+                ocr.TesseractOCR(self.engine, Path(r"\\server\share\models"))
+            mapped = ocr.TesseractOCR(Path("Z:/tesseract.exe"), Path("Z:/models"))
+            with patch.object(ocr, "_drive_is_local", return_value=False):
+                self.assertFalse(mapped.capability().available)
+                self.assertEqual(mapped.recognize_png(png()).status, "unavailable")
+            inspect.assert_not_called()
+            run.assert_not_called()
+
+    def test_reparse_ancestor_refused_before_child_lookup(self):
+        root = SimpleNamespace(st_mode=stat.S_IFDIR, st_file_attributes=0)
+        link = SimpleNamespace(st_mode=stat.S_IFDIR, st_file_attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT)
+        target = Path("C:/reparse-parent/model/eng.traineddata")
+        with patch.object(ocr, "_drive_is_local", return_value=True), patch.object(
+                ocr, "_local_component_stat", side_effect=[root, link]) as inspect:
+            with self.assertRaises(OSError):
+                ocr._local_stat(target)
+            self.assertEqual(inspect.call_count, 2)
+
+    def test_remote_drive_and_dos_alias_checks(self):
+        class Kernel:
+            def GetDriveTypeW(self, root):
+                return 4 if root.startswith("Z:") else 3
+
+            def QueryDosDeviceW(self, drive, buffer, length):
+                self.last_drive = drive
+                buffer.value = r"\??\C:\folder" if drive == "S:" else r"\Device\HarddiskVolume3"
+                return len(buffer.value)
+
+        kernel = Kernel()
+        with patch.object(ocr.ctypes.windll, "kernel32", kernel):
+            self.assertFalse(ocr._drive_is_local("Z:/"))
+            self.assertFalse(hasattr(kernel, "last_drive"))
+            self.assertFalse(ocr._drive_is_local("S:/"))
+            self.assertTrue(ocr._drive_is_local("C:/"))
+
+    def test_reparse_attribute_refused_before_lstat(self):
+        class Kernel:
+            def GetFileAttributesW(self, path):
+                return stat.FILE_ATTRIBUTE_REPARSE_POINT
+
+        with patch.object(ocr.ctypes.windll, "kernel32", Kernel()), patch.object(ocr.os, "lstat") as inspect:
+            with self.assertRaises(OSError):
+                ocr._local_component_stat(Path("C:/synthetic-placeholder"))
+            inspect.assert_not_called()
+
+    def test_hash_growth_read_is_bounded(self):
+        fake_meta = self.engine.stat()
+        reads = []
+
+        class Growing(io.BytesIO):
+            def fileno(self):
+                return 123
+
+            def read(self, n):
+                reads.append(n)
+                return super().read(n)
+
+        with patch.object(ocr, "_local_stat", return_value=fake_meta), patch.object(
+                ocr.os, "fstat", return_value=fake_meta), patch.object(
+                Path, "open", return_value=Growing(b"x" * 1024)), patch.object(ocr, "MAX_TOOL_BYTES", 16):
+            with self.assertRaisesRegex(OSError, "grew beyond"):
+                ocr._fingerprint(self.engine)
+        self.assertEqual(reads, [17])
+
+    def test_changed_engine_or_model_invalidates_session_before_spawn(self):
+        for path in (self.engine, self.models / "eng.traineddata"):
+            with self.subTest(path=path.name):
+                provider = ocr.TesseractOCR(self.engine, self.models)
+                with patch.object(ocr, "_run_bounded", return_value=("ok", b"tesseract v5.4.0\n")):
+                    self.assertTrue(provider.capability().available)
+                path.write_bytes(path.read_bytes() + b"changed")
+                with patch.object(ocr, "_run_bounded") as run:
+                    self.assertFalse(provider.capability().available)
+                    self.assertEqual(provider.recognize_png(png()).status, "unavailable")
+                    run.assert_not_called()
+
+    def test_changed_model_during_recognition_discards_text(self):
+        def change_model(*args, **kwargs):
+            (self.models / "eng.traineddata").write_bytes(b"changed during recognition")
+            return "ok", b"do not index stale provenance"
+
+        with patch.object(ocr, "_run_bounded", side_effect=change_model):
+            result = self.provider.recognize_png(png())
+        self.assertEqual(result.status, "unavailable")
+        self.assertEqual(result.text, "")
+        self.assertFalse(self.provider.capability().available)
+
+
+
+class ProcessTests(unittest.TestCase):
     def run_child(self, code, **kwargs):
         return ocr._run_bounded([sys.executable, "-c", code], data=b"page", **kwargs)
 

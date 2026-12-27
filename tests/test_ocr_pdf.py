@@ -1,0 +1,97 @@
+"""Optional actual image-only PDF -> shared renderer -> local OCR proof."""
+import hashlib
+import importlib.util
+import os
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+from indexary.ocr import TesseractOCR
+
+
+def image_only_pdf(jpeg: bytes) -> bytes:
+    """Small valid PDF containing a raster image, never searchable text."""
+    content = b"q 700 0 0 410 0 0 cm /Im0 Do Q"
+    objects = [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 700 410] "
+        b"/Resources << /XObject << /Im0 4 0 R >> >> /Contents 5 0 R >>",
+        (b"<< /Type /XObject /Subtype /Image /Width 1400 /Height 820 /ColorSpace /DeviceRGB "
+         b"/BitsPerComponent 8 /Filter /DCTDecode /Length " + str(len(jpeg)).encode()
+         + b" >>\nstream\n" + jpeg + b"\nendstream"),
+        (b"<< /Length " + str(len(content)).encode() + b" >>\nstream\n"
+         + content + b"\nendstream"),
+    ]
+    pdf = bytearray(b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n")
+    offsets = [0]
+    for num, obj in enumerate(objects, 1):
+        offsets.append(len(pdf))
+        pdf.extend(f"{num} 0 obj\n".encode() + obj + b"\nendobj\n")
+    xref = len(pdf)
+    pdf.extend(f"xref\n0 {len(offsets)}\n0000000000 65535 f \n".encode())
+    for offset in offsets[1:]:
+        pdf.extend(f"{offset:010d} 00000 n \n".encode())
+    pdf.extend(f"trailer\n<< /Size {len(offsets)} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n".encode())
+    return bytes(pdf)
+
+
+@unittest.skipUnless(os.name == "nt" and os.environ.get("INDEXARY_TEST_TESSERACT")
+                     and os.environ.get("INDEXARY_TEST_TESSDATA")
+                     and importlib.util.find_spec("pypdf") and importlib.util.find_spec("pypdfium2")
+                     and importlib.util.find_spec("indexary.visual_preview"),
+                     "Native OCR and optional shared PDF page renderer required.")
+class ScannedPdfOcrTest(unittest.TestCase):
+    def test_image_only_pdf_native_ocr_no_source_change(self):
+        from pypdf import PdfReader
+        from indexary.visual_preview import png_dimensions, render_pdf_page
+
+        # Generate by painting invented text in memory, not desktop capture.
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            raster, page = root / "synthetic.jpg", root / "scanned.pdf"
+            ps = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+            script = """
+Add-Type -AssemblyName System.Drawing
+$b = New-Object Drawing.Bitmap(1400,820)
+$g = [Drawing.Graphics]::FromImage($b)
+$f = New-Object Drawing.Font('Arial', 54, [Drawing.FontStyle]::Regular, [Drawing.GraphicsUnit]::Pixel)
+try {
+  $g.Clear([Drawing.Color]::White)
+  $g.TextRenderingHint = [Drawing.Text.TextRenderingHint]::AntiAliasGridFit
+  $g.DrawString('SCANNED DOCUMENT', $f, [Drawing.Brushes]::Black, 80, 110)
+  $g.DrawString('SYNTHETIC ARCHIVE 7362', $f, [Drawing.Brushes]::Black, 80, 245)
+  $g.DrawString('NO EMBEDDED TEXT LAYER', $f, [Drawing.Brushes]::Black, 80, 380)
+  $b.Save($env:INDEXARY_OCR_PDF_JPEG, [Drawing.Imaging.ImageFormat]::Jpeg)
+} finally { $f.Dispose(); $g.Dispose(); $b.Dispose() }
+"""
+            subprocess.run([str(ps), "-NoProfile", "-NonInteractive", "-Command", script],
+                           env=dict(os.environ, INDEXARY_OCR_PDF_JPEG=str(raster)),
+                           check=True, timeout=20, capture_output=True,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            page.write_bytes(image_only_pdf(raster.read_bytes()))
+            source = page.read_bytes()
+            digest = hashlib.sha256(source).hexdigest()
+            with page.open("rb") as f:
+                reader = PdfReader(f)
+                self.assertEqual(len(reader.pages), 1)
+                self.assertFalse(reader.pages[0].extract_text().strip())
+            rendered = render_pdf_page(page, digest, 1, workspace=root, max_edge=2400)
+            width, height = png_dimensions(rendered)
+            self.assertLessEqual(max(width, height), 2400)
+            self.assertGreaterEqual(width, 2390)
+            self.assertAlmostEqual(width / height, 700 / 410, delta=0.01)
+            provider = TesseractOCR(Path(os.environ["INDEXARY_TEST_TESSERACT"]),
+                                    Path(os.environ["INDEXARY_TEST_TESSDATA"]))
+            self.assertTrue(provider.capability().available)
+            result = provider.recognize_png(rendered, timeout=10)
+            self.assertEqual(result.status, "ok", result.warning)
+            actual = [line for line in result.text.splitlines() if line.strip()]
+            self.assertEqual(actual, ["SCANNED DOCUMENT", "SYNTHETIC ARCHIVE 7362", "NO EMBEDDED TEXT LAYER"])
+            self.assertEqual(page.read_bytes(), source)
+            self.assertEqual(set(item.name for item in root.iterdir()), {"synthetic.jpg", "scanned.pdf"})
+
+
+if __name__ == "__main__":
+    unittest.main()
