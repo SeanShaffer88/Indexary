@@ -9,12 +9,13 @@ separate; OCR text can contain recognition errors. The original is not changed.
    how many pages remain and how many (at most eight) can run in this pass.
 3. Choose a trusted installed Tesseract executable, its local `tessdata`
    directory, and one installed recognition language code (such as `eng`).
-   The known conventional Windows install path is suggested only if present
-   when the dialog is explicitly opened. No tool discovery, installation or
+   The conventional Windows install path is offered as a literal suggestion
+   when the dialog is opened; existence is not probed before Start OCR. No tool discovery, installation or
    network activity occurs. Start OCR explicitly authorizes that executable.
 4. **Start OCR** begins an indeterminate progress display. **Cancel OCR** stops
    the pass; the library publishes only a successfully completed pass. If a
-   source changes during setup, reopen OCR to confirm the current index record.
+   source or canonical revision changes during setup or before the worker starts,
+   reopen OCR to confirm the current index record.
 5. Search recognized terms or choose the separate `PDF page N (OCR)` section.
    The inspector flags OCR-generated text, and the end-of-pass status reports
    checked pages, pages with recognized text, and remaining eligible pages.

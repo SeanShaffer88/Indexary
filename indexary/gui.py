@@ -828,23 +828,31 @@ class IndexaryWindow:
         if not pages or self.selected is None or self.scan_busy or self.action_busy or self.closing:
             return
         doc_id = self.selected["id"]
-        source_hash = (self.current_doc or {}).get("source", {}).get("sha256")
+        try:
+            from .library import ocr_revision
+            approved_revision = ocr_revision(self.current_doc)
+        except (ImportError, ValueError, TypeError):
+            self.scan_var.set("OCR revision validation is unavailable in this build.")
+            return
         config = choose_ocr_provider(self.root, str(self.selected.get("name", "PDF")), len(pages))
         # Pending refreshes can run during the nested modal. Do not apply a previous
-        # record's confirmation to a newly selected document.
-        if config is None or self.selected is None or self.selected.get("id") != doc_id or self.closing:
+        # record's confirmation to a newly selected document or revision.
+        if config is None or self.selected is None or self.selected.get("id") != doc_id or self.current_doc is None or self.closing:
             return
-        if (self.current_doc or {}).get("source", {}).get("sha256") != source_hash or eligible_ocr_pages(self.current_doc) != pages:
+        if ocr_revision(self.current_doc) != approved_revision:
             self.scan_var.set("PDF record changed during OCR setup. Choose OCR again to confirm the current record.")
             return
-        self._start_ocr(config)
+        self._start_ocr(config, expected_revision=approved_revision)
 
-    def _start_ocr(self, config: tuple[Path, Path, str]) -> None:
+    def _start_ocr(self, config: tuple[Path, Path, str], *, expected_revision: str) -> None:
         pages = eligible_ocr_pages(self.current_doc)
         if not pages or self.selected is None or self.scan_busy or self.action_busy or self.closing:
             return
+        from .library import ocr_revision
+        if ocr_revision(self.current_doc) != expected_revision:
+            self.scan_var.set("PDF record changed during OCR setup. Choose OCR again to confirm the current record.")
+            return
         doc_id = self.selected["id"]
-        source_hash = (self.current_doc or {}).get("source", {}).get("sha256")
         self._close_page_preview()
         self.ocr_pending_pages = pages
         self.ocr_cancel.clear()
@@ -864,10 +872,10 @@ class IndexaryWindow:
                 from .ocr import TesseractOCR
                 provider = TesseractOCR(*config)
                 with Library(self.workspace, reconcile=False) as library:
-                    current = library.get_document(doc_id)
-                    if not current or current.get("source", {}).get("sha256") != source_hash or eligible_ocr_pages(current) != pages:
-                        raise ValueError("PDF record changed before OCR started. Refresh and confirm the current record.")
-                    result = library.enrich_pdf_ocr(doc_id, provider, cancel=self.ocr_cancel.is_set)
+                    # Atomic approval boundary: the library checks this exact token
+                    # from its own initial canonical row before provider/rendering.
+                    result = library.enrich_pdf_ocr(doc_id, provider, cancel=self.ocr_cancel.is_set,
+                                                    expected_revision=expected_revision)
                 self.output.put(("ocr_done", token, result, None))
             except Exception as exc:
                 # Display only the locally validated provider/library message, never

@@ -7,28 +7,57 @@ import re
 
 # Keep the UI disclosure aligned with the library's bounded pass contract.
 OCR_PASS_PAGES = 8
-
-
-def _page_set(values: Any) -> set[int]:
-    return {value for value in values if type(value) is int and value > 0} if isinstance(values, list) else set()
+MAX_INDEXED_PDF_PAGES = 1000
 
 
 def ocr_page_counts(doc: Mapping[str, Any] | None) -> tuple[set[int], set[int]]:
-    if not doc or doc.get('format') != 'pdf' or doc.get('stale'):
+    if not doc or doc.get('format') != 'pdf' or doc.get('stale') or doc.get('status') not in ('ok', 'partial', 'needs_ocr'):
         return set(), set()
-    metadata = doc.get('metadata')
-    if not isinstance(metadata, Mapping):
+    metadata, source = doc.get('metadata'), doc.get('source')
+    if not isinstance(metadata, Mapping) or not isinstance(source, Mapping) or not re.fullmatch(r'[0-9a-f]{64}', str(source.get('sha256', ''))):
         return set(), set()
-    empty = _page_set(metadata.get('pages_without_text'))
-    count = metadata.get('page_count')
-    if type(count) is int and count >= 0:
-        empty = {n for n in empty if n <= count}
-    return empty, _page_set(metadata.get('ocr_completed_pages')) & empty
+    count, values = metadata.get('page_count'), metadata.get('pages_without_text', [])
+    if type(count) is not int or count < 1 or not isinstance(values, list) or len(values) > MAX_INDEXED_PDF_PAGES:
+        return set(), set()
+    if any(type(n) is not int or not 1 <= n <= min(count,MAX_INDEXED_PDF_PAGES) for n in values) or len(set(values)) != len(values):
+        return set(), set()
+    empty = set(values)
+    # No-text observations are completed too, even if no searchable section exists.
+    provenance = metadata.get('ocr_pages', [])
+    if not isinstance(provenance, list):
+        return set(), set()
+    if len(provenance) > len(empty) or any(not isinstance(record, Mapping) or type(record.get('page')) is not int or record['page'] not in empty for record in provenance):
+        return set(), set()
+    prior = {record['page'] for record in provenance}
+    if len(prior) != len(provenance):
+        return set(), set()
+    completed = metadata.get('ocr_completed_pages', sorted(prior))
+    if not isinstance(completed, list) or any(type(n) is not int or n not in empty for n in completed) or completed != sorted(prior):
+        return set(), set()
+    return empty, set(completed)
 
 
 def eligible_ocr_pages(doc: Mapping[str, Any] | None) -> tuple[int, ...]:
     empty, complete = ocr_page_counts(doc)
-    return tuple(sorted(empty - complete))
+    if not empty or doc is None:
+        return ()
+    sections = doc.get('sections')
+    if not isinstance(sections, list):
+        return ()
+    occupied, native_empty = set(), set()
+    for section in sections:
+        if not isinstance(section, Mapping) or not isinstance(section.get('text'), str):
+            return ()
+        locator = section.get('locator')
+        page = locator.get('page') if isinstance(locator, Mapping) else None
+        if type(page) is int and page > 0:
+            if section['text'].strip():
+                occupied.add(page)
+            elif section.get('kind') == 'page':
+                native_empty.add(page)
+    if not empty <= (native_empty | occupied):
+        return ()
+    return tuple(sorted(empty - complete - occupied))
 
 
 def ocr_text_section(section: Mapping[str, Any], doc: Mapping[str, Any] | None = None) -> bool:
@@ -53,9 +82,16 @@ def ocr_pass_summary(before: tuple[int, ...], result: Mapping[str, Any]) -> str:
                 if isinstance(locator, Mapping) and type(locator.get('page')) is int:
                     recognized.add(locator['page'])
     changed = len(recognized & newly_done)
-    remaining = len(empty - done)
+    remaining = len(eligible_ocr_pages(result))
     return (f"OCR pass finished: {len(newly_done)} pages checked, {changed} with recognized text; "
             f"{remaining} eligible pages remain. " + ("Recognized text is searchable." if changed else "No new searchable text."))
+
+
+def suggested_ocr_paths(platform: str) -> tuple[str, str]:
+    """Literal conventional Windows location only; no stat, resolution or probing."""
+    if platform == 'nt':
+        return (r'C:\Program Files\Tesseract-OCR\tesseract.exe', r'C:\Program Files\Tesseract-OCR\tessdata')
+    return '', ''
 
 
 def validate_ocr_selection(executable: str, model_dir: str, language: str) -> tuple[Path, Path, str]:

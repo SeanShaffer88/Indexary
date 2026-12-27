@@ -6,7 +6,7 @@ from pathlib import Path
 import tkinter as tk
 from tkinter import filedialog, ttk
 
-from .ocr_ui_logic import OCR_PASS_PAGES, validate_ocr_selection
+from .ocr_ui_logic import OCR_PASS_PAGES, suggested_ocr_paths, validate_ocr_selection
 
 
 def choose_ocr_provider(parent: tk.Tk, document_name: str, eligible: int) -> tuple[Path, Path, str] | None:
@@ -21,20 +21,16 @@ def choose_ocr_provider(parent: tk.Tk, document_name: str, eligible: int) -> tup
     frame.grid(row=0, column=0, sticky='nsew')
     frame.columnconfigure(0, weight=1)
     result = None
-    exe_default = model_default = ''
-    # One known conventional installed location, checked only now, never searched.
-    if os.name == 'nt':
-        exe = Path(r'C:\Program Files\Tesseract-OCR\tesseract.exe')
-        model = exe.parent/'tessdata'
-        if exe.is_file() and model.is_dir():
-            exe_default, model_default = str(exe), str(model)
+    # Literal conventional location, not a filesystem probe. Provider admits
+    # and verifies the executable and model only after explicit Start OCR.
+    exe_default, model_default = suggested_ocr_paths(os.name)
     exe_var = tk.StringVar(window, value=exe_default)
     model_var = tk.StringVar(window, value=model_default)
     lang_var = tk.StringVar(window, value='eng')
     error_var = tk.StringVar(window)
     intro = ttk.Label(frame, text=f'{document_name[:120]}\nUp to {min(eligible,OCR_PASS_PAGES)} of {eligible} textless pages in this pass. Existing extracted text and the original PDF stay unchanged.', wraplength=560, justify='left')
     intro.grid(row=0,column=0,columnspan=2,sticky='ew',pady=(0,8))
-    note = ttk.Label(frame, text='Choose a trusted installed Tesseract executable and its local tessdata directory. Starting OCR runs that executable locally; nothing is uploaded, downloaded or installed. OCR text may contain recognition errors.',wraplength=560,justify='left',style='Muted.TLabel')
+    note = ttk.Label(frame, text='Confirm the suggested path or choose a trusted installed Tesseract executable and local tessdata directory. Starting OCR runs that executable locally; nothing is uploaded, downloaded or installed. OCR text may contain recognition errors.',wraplength=560,justify='left',style='Muted.TLabel')
     note.grid(row=1,column=0,columnspan=2,sticky='ew',pady=(0,12))
     ttk.Label(frame,text='Tesseract executable').grid(row=2,column=0,columnspan=2,sticky='w')
     exe_entry = ttk.Entry(frame,textvariable=exe_var)
