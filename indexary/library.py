@@ -821,6 +821,151 @@ class Library:
         canonical = self.conn.execute("SELECT canonical_json FROM documents WHERE id=?", (int(doc_id),)).fetchone()[0]
         return json.loads(canonical)
 
+    @staticmethod
+    def _validate_ocr_addition(before: dict, after: dict, source_sha: str) -> None:
+        """Reject accidental replacement, duplicate pages, or unbounded provenance."""
+        from .ocr_pdf import MAX_OCR_PAGES
+        old_sections, new_sections = before["sections"], after["sections"]
+        if new_sections[:len(old_sections)] != old_sections:
+            raise ValueError("OCR attempted to replace indexed text")
+        if after["warnings"][:len(before["warnings"])] != before["warnings"]:
+            raise ValueError("OCR attempted to replace indexed warnings")
+        old_meta, new_meta = before["metadata"], after["metadata"]
+        reserved = {"ocr_pages", "ocr_completed_pages"}
+        if ({k:v for k,v in old_meta.items() if k not in reserved}
+                != {k:v for k,v in new_meta.items() if k not in reserved}):
+            raise ValueError("OCR attempted to replace indexed metadata")
+        if after["status"] not in {before["status"], "partial"}:
+            raise ValueError("OCR attempted an unsupported extraction status change")
+        missing = set(old_meta.get("pages_without_text", []))
+        prior = old_meta.get("ocr_completed_pages", [])
+        complete = new_meta.get("ocr_completed_pages", [])
+        provenance = old_meta.get("ocr_pages", [])
+        all_provenance = new_meta.get("ocr_pages", [])
+        if not all(isinstance(value, list) for value in (prior, complete, provenance, all_provenance)):
+            raise ValueError("Invalid OCR completion metadata")
+        if (complete[:len(prior)] != prior or all_provenance[:len(provenance)] != provenance
+                or len(all_provenance) != len(complete) or len(provenance) != len(prior)):
+            raise ValueError("OCR attempted to replace prior page provenance")
+        pages = complete[len(prior):]
+        if (len(pages) > MAX_OCR_PAGES or any(type(p) is not int for p in complete)
+                or len(set(complete)) != len(complete) or not set(complete) <= missing):
+            raise ValueError("Invalid OCR page coverage")
+        occupied = {section["locator"].get("page") for section in old_sections
+                    if section["text"].strip()}
+        if set(pages) & occupied:
+            raise ValueError("OCR attempted to replace a native text page")
+        expected_text_pages = []
+        required = {"page", "status", "provider", "version", "language", "executable_sha256",
+                    "model_sha256", "source_sha256", "renderer", "truncated"}
+        for page, receipt in zip(pages, all_provenance[len(provenance):]):
+            if (not isinstance(receipt, dict) or set(receipt) != required or receipt["page"] != page
+                    or receipt["status"] not in {"ok", "no_text"} or receipt["source_sha256"] != source_sha
+                    or type(receipt["truncated"]) is not bool):
+                raise ValueError("Invalid OCR page provenance")
+            for name in ("executable_sha256", "model_sha256", "source_sha256"):
+                if not isinstance(receipt[name], str) or not re.fullmatch(r"[0-9a-fA-F]{64}", receipt[name]):
+                    raise ValueError("Invalid OCR provider digest")
+            for name in ("provider", "version", "language", "renderer"):
+                if not isinstance(receipt[name], str) or not 0 < len(receipt[name]) <= 256:
+                    raise ValueError("Invalid OCR provider provenance")
+            if receipt["status"] == "ok":
+                expected_text_pages.append(page)
+        appended = new_sections[len(old_sections):]
+        if [item["locator"].get("page") for item in appended] != expected_text_pages:
+            raise ValueError("OCR sections do not match completed page provenance")
+        for section in appended:
+            if (section["kind"] != "ocr_page" or section["locator"].get("source") != "ocr"
+                    or not section["text"].strip() or len(section["text"].encode("utf-8")) > 256*1024):
+                raise ValueError("Invalid OCR text section")
+
+    def enrich_pdf_ocr(self, doc_id: int, provider, *, cancel: Callable[[], bool] | None = None) -> dict:
+        """Explicit, bounded OCR addition for one unchanged indexed PDF.
+
+        OCR never replaces existing native text or other provider metadata.
+        No database transaction is held during rendering or recognition.
+        """
+        from .ocr_pdf import enrich_pdf_ocr
+        _cancelled(cancel)
+        row = self.conn.execute(
+            "SELECT id,path,name,format,status,sha256,size_bytes,mtime_ns,stale_reason,canonical_json "
+            "FROM documents WHERE id=?", (int(doc_id),)).fetchone()
+        if row is None:
+            raise KeyError(f"Document {doc_id} not found")
+        if row["format"] != "pdf" or row["status"] not in {"ok", "partial", "needs_ocr"}:
+            raise ValueError("OCR requires a successfully indexed PDF")
+        if row["stale_reason"]:
+            raise ValueError("Source changed or missing; rescan before OCR")
+        path = Path(row["path"])
+        original = json.loads(row["canonical_json"])
+
+        def source_identity(expected=None):
+            try:
+                st = _safe_stat(path)
+                if (not stat.S_ISREG(st.st_mode)
+                    or (st.st_size, st.st_mtime_ns) != (row["size_bytes"], row["mtime_ns"])
+                    or (expected is not None and _signature(st) != _signature(expected))
+                    or _digest(path, st, cancel) != row["sha256"]):
+                    raise ValueError("Source bytes changed")
+                return st
+            except (OSError, ValueError) as exc:
+                # Preserve the indexed revision's content, but suppress its
+                # stale search passages; conditional update protects a rescan.
+                self._mark_stale(row, "Source changed or inaccessible during OCR; rescan required")
+                raise ValueError("Source changed or inaccessible; rescan before OCR") from exc
+
+        identity = source_identity()
+        baseline = {key: original[key] for key in ("format", "status", "metadata", "sections", "warnings")}
+        missing = baseline["metadata"].get("pages_without_text", [])
+        completed = baseline["metadata"].get("ocr_completed_pages", [])
+        if not isinstance(missing, list) or not isinstance(completed, list):
+            raise ValueError("Invalid indexed OCR page coverage")
+        if any(type(page) is not int or page <= 0 for page in missing + completed):
+            raise ValueError("Invalid indexed OCR page numbers")
+        if not set(completed) <= set(missing):
+            raise ValueError("Invalid indexed OCR completion state")
+        if not set(missing) - set(completed):
+            return original
+        try:
+            enriched = enrich_pdf_ocr(json.loads(_json(baseline)), path, row["sha256"], provider,
+                                      workspace=self.workspace, cancel=cancel)
+        except (OSError, ValueError, TimeoutError):
+            _cancelled(cancel)
+            # No provider output was committed. A changed source, if observed,
+            # still needs stale suppression even if OCR itself failed first.
+            source_identity(identity)
+            raise
+        _cancelled(cancel)
+        source_identity(identity)
+        if not isinstance(enriched, dict):
+            raise ValueError("Invalid OCR result")
+        enriched = _clean_result(enriched, "pdf")
+        self._validate_ocr_addition(baseline, enriched, row["sha256"])
+        if enriched == baseline:
+            return original
+        result = {**original, **enriched}
+        canonical = _json(result)
+        if len(canonical.encode("utf-8")) > MAX_RECORD_BYTES:
+            raise ValueError("OCR would exceed canonical record size limit")
+        _cancelled(cancel)
+        with self.conn:
+            updated = self.conn.execute(
+                "UPDATE documents SET status=?,section_count=?,canonical_json=?,sidecar_dirty=1 "
+                "WHERE id=? AND canonical_json=? AND stale_reason=''",
+                (enriched["status"], len(enriched["sections"]), canonical, row["id"], row["canonical_json"]))
+            if not updated.rowcount:
+                raise ValueError("Document index changed during OCR; retry against the current record")
+            # Cancellation here rolls back the complete transaction, including
+            # any preceding update. Once committed, the pass is published.
+            _cancelled(cancel)
+            self.conn.execute("DELETE FROM sections_fts WHERE doc_id=?", (row["id"],))
+            sections = enriched["sections"] or [{"label": row["name"], "locator": {}, "text": ""}]
+            self.conn.executemany("INSERT INTO sections_fts(doc_id,label,text,name,locator) VALUES(?,?,?,?,?)",
+                                  ((row["id"], s["label"], s["text"], row["name"], _json(s["locator"])) for s in sections))
+            _cancelled(cancel)
+        self._mirror(row["id"], canonical)
+        return result
+
     def export_json(self, doc_id: int, dest: Path, include_path: bool = False, *, include_layout: bool = False) -> Path:
         record = self.get_document(doc_id)
         if record["stale"]:

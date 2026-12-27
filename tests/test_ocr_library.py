@@ -1,0 +1,172 @@
+"""Synthetic persistence tests; native OCR page quality is tested separately."""
+import copy
+import hashlib
+import json
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from indexary.library import Library, Cancelled
+
+
+class OcrLibraryTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.source = self.root / "sample.pdf"
+        self.source.write_bytes(b"%PDF synthetic persistence fixture")
+        self.original_bytes = self.source.read_bytes()
+        self.sha = hashlib.sha256(self.original_bytes).hexdigest()
+        self.library = Library(self.root / "index")
+        self.addCleanup(self.library.close)
+        self.baseline = {
+            "format": "pdf", "status": "partial",
+            "metadata": {"page_count": 3, "pages_without_text": [2,3],
+                         "pdf_layout": {"status": "pending test metadata"}},
+            "warnings": ["native text omitted on some pages"],
+            "sections": [{"kind":"page","label":"Page 1","locator":{"page":1},"text":"native sentinel"}],
+        }
+        self.doc_id, _ = self.library._save(self.source, self.source.stat(), self.sha, self.baseline)
+        self.before = self.library.get_document(self.doc_id)
+        self.provider = object()
+
+    def addition(self, baseline, path=None, expected_sha=None, provider=None, **kwargs):
+        result = copy.deepcopy(baseline)
+        assert baseline["metadata"]["pages_without_text"] == [2,3]
+        assert path == self.source and expected_sha == self.sha and provider is self.provider
+        result["sections"].append({"kind":"ocr_page","label":"PDF page 2 (OCR)",
+                                   "locator":{"page":2,"source":"ocr"},"text":"recovered sentinel"})
+        def provenance(page, status):
+            return {"page":page,"status":status,"provider":"tesseract","version":"fixture","language":"eng",
+                    "executable_sha256":"a"*64,"model_sha256":"b"*64,"source_sha256":self.sha,
+                    "renderer":"fixture","truncated":False}
+        result["metadata"]["ocr_pages"] = [provenance(2,"ok"),provenance(3,"no_text")]
+        result["metadata"]["ocr_completed_pages"] = [2,3]
+        return result
+
+    def mirror(self):
+        return json.loads((self.library.records / f"document-{self.doc_id}.json").read_text("utf-8"))
+
+    def test_explicit_enrichment_refresh_search_and_repeat(self):
+        self.assertFalse(self.library.search("recovered"))
+        with patch("indexary.ocr_pdf.enrich_pdf_ocr", side_effect=self.addition) as helper:
+            record = self.library.enrich_pdf_ocr(self.doc_id, self.provider)
+            repeat = self.library.enrich_pdf_ocr(self.doc_id, self.provider)
+        self.assertEqual(helper.call_count, 1)
+        self.assertEqual(record, repeat)
+        self.assertEqual(record["id"], self.doc_id)
+        self.assertEqual(record["sections"][0], self.before["sections"][0])
+        self.assertEqual(record["metadata"]["pdf_layout"], self.before["metadata"]["pdf_layout"])
+        self.assertEqual(record["metadata"]["ocr_completed_pages"], [2,3])
+        self.assertEqual(record, self.mirror())
+        hit = self.library.search("recovered")[0]
+        self.assertEqual(hit["locator"], {"page":2,"source":"ocr"})
+        self.assertEqual(self.library.search("native")[0]["locator"], {"page":1})
+        self.assertEqual(self.source.read_bytes(), self.original_bytes)
+        self.assertEqual(self.library.scan([self.source])["skipped"], 1)
+        self.assertEqual(self.library.get_document(self.doc_id), record)
+        with Library(self.library.workspace) as reopened:
+            self.assertEqual(reopened.get_document(self.doc_id), record)
+            self.assertEqual(reopened.search("recovered")[0]["locator"], hit["locator"])
+
+    def test_provider_failure_and_invalid_replacement_preserve_index(self):
+        for error in (ValueError("provider unavailable"), TimeoutError("provider timeout")):
+            with patch("indexary.ocr_pdf.enrich_pdf_ocr", side_effect=error):
+                with self.assertRaises(type(error)):
+                    self.library.enrich_pdf_ocr(self.doc_id, self.provider)
+            self.assertEqual(self.library.get_document(self.doc_id), self.before)
+            self.assertEqual(self.mirror(), self.before)
+        def corrupt(*args, **kwargs):
+            result = self.addition(*args, **kwargs)
+            result["sections"][0]["text"] = "changed native text"
+            return result
+        with patch("indexary.ocr_pdf.enrich_pdf_ocr", side_effect=corrupt):
+            with self.assertRaisesRegex(ValueError,"replace indexed text"):
+                self.library.enrich_pdf_ocr(self.doc_id, self.provider)
+        self.assertEqual(self.library.get_document(self.doc_id), self.before)
+        self.assertEqual(self.library.search("native")[0]["text"], "native sentinel")
+        self.assertFalse(self.library.search("recovered"))
+
+    def test_cancel_before_commit_rolls_back_fts_and_canonical(self):
+        def cancel():
+            row = self.library.conn.execute("SELECT canonical_json FROM documents WHERE id=?", (self.doc_id,)).fetchone()
+            return "ocr_completed_pages" in row[0]
+        with patch("indexary.ocr_pdf.enrich_pdf_ocr", side_effect=self.addition):
+            with self.assertRaises(Cancelled):
+                self.library.enrich_pdf_ocr(self.doc_id, self.provider, cancel=cancel)
+        self.assertEqual(self.library.get_document(self.doc_id), self.before)
+        self.assertEqual(self.mirror(), self.before)
+        self.assertFalse(self.library.search("recovered"))
+        self.assertTrue(self.library.search("native"))
+
+    def test_concurrent_same_source_metadata_refresh_wins_cas(self):
+        newer = {"status":"ok","provider":"newer layout"}
+        def interleave(*args, **kwargs):
+            result = self.addition(*args, **kwargs)
+            with Library(self.library.workspace, reconcile=False) as other:
+                expected = other.conn.execute("SELECT canonical_json FROM documents WHERE id=?", (self.doc_id,)).fetchone()[0]
+                self.assertEqual(other._save_layout_only(self.doc_id, expected, newer), (True,True))
+            return result
+        with patch("indexary.ocr_pdf.enrich_pdf_ocr", side_effect=interleave):
+            with self.assertRaisesRegex(ValueError,"index changed"):
+                self.library.enrich_pdf_ocr(self.doc_id, self.provider)
+        current = self.library.get_document(self.doc_id)
+        self.assertEqual(current["metadata"]["pdf_layout"], newer)
+        self.assertEqual(self.mirror(), current)
+        self.assertFalse(self.library.search("recovered"))
+        self.assertTrue(self.library.search("native"))
+
+    def test_failure_of_later_pass_preserves_earlier_ocr(self):
+        def first_pass(*args, **kwargs):
+            result = self.addition(*args, **kwargs)
+            result["metadata"]["ocr_pages"].pop()
+            result["metadata"]["ocr_completed_pages"].pop()
+            return result
+        with patch("indexary.ocr_pdf.enrich_pdf_ocr", side_effect=first_pass):
+            first = self.library.enrich_pdf_ocr(self.doc_id, self.provider)
+        with patch("indexary.ocr_pdf.enrich_pdf_ocr", side_effect=TimeoutError("later pass")):
+            with self.assertRaises(TimeoutError):
+                self.library.enrich_pdf_ocr(self.doc_id, self.provider)
+        self.assertEqual(self.library.get_document(self.doc_id), first)
+        self.assertEqual(self.mirror(), first)
+        self.assertEqual(self.library.search("recovered")[0]["locator"]["page"], 2)
+
+    def test_changed_byte_concurrent_reindex_is_not_staled_by_ocr(self):
+        replacement = b"%PDF synthetic newer source revision"
+        newer_sha = hashlib.sha256(replacement).hexdigest()
+        def interleave(*args, **kwargs):
+            result = self.addition(*args, **kwargs)
+            self.source.write_bytes(replacement)
+            with Library(self.library.workspace, reconcile=False) as other:
+                newer = copy.deepcopy(self.baseline)
+                newer["sections"][0]["text"] = "new revision sentinel"
+                self.assertEqual(other._save(self.source, self.source.stat(), newer_sha, newer)[0], self.doc_id)
+            return result
+        with patch("indexary.ocr_pdf.enrich_pdf_ocr", side_effect=interleave):
+            with self.assertRaisesRegex(ValueError, "Source changed"):
+                self.library.enrich_pdf_ocr(self.doc_id, self.provider)
+        current = self.library.get_document(self.doc_id)
+        self.assertFalse(current["stale"])
+        self.assertEqual(current["source"]["sha256"], newer_sha)
+        self.assertEqual(self.mirror(), current)
+        self.assertFalse(self.library.search("native"))
+        self.assertFalse(self.library.search("recovered"))
+        self.assertTrue(self.library.search("new revision"))
+
+    def test_changed_source_with_restored_metadata_refuses_ocr(self):
+        old_stat = self.source.stat()
+        self.source.write_bytes(b"X" * len(self.original_bytes))
+        os.utime(self.source, ns=(old_stat.st_atime_ns, old_stat.st_mtime_ns))
+        with patch("indexary.ocr_pdf.enrich_pdf_ocr") as helper:
+            with self.assertRaisesRegex(ValueError,"Source changed"):
+                self.library.enrich_pdf_ocr(self.doc_id, self.provider)
+        helper.assert_not_called()
+        self.assertTrue(self.library.get_document(self.doc_id)["stale"])
+        self.assertFalse(self.library.search("native"))
+        self.assertEqual(self.source.read_bytes(), b"X" * len(self.original_bytes))
+
+if __name__ == "__main__":
+    unittest.main()
