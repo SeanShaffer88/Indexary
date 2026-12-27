@@ -3,6 +3,9 @@
 OCR is an explicit action on a selected, nonstale PDF containing pages where
 normal PDF text extraction found no text. Existing extracted text remains
 separate; OCR text can contain recognition errors. The original is not changed.
+Pages with any native extracted text are skipped, even if that text is only a
+typed header or footer beside a scanned image. This does not recognize every
+image in a mixed PDF page.
 
 1. Index a PDF as usual, then choose it in Library or Search.
 2. Choose **OCR missing text (N)…** in the source inspector. The dialog says

@@ -1,4 +1,4 @@
-# Windows private preview build receipt
+# Windows private preview build instructions and 0.1.0 receipt
 
 Built 2026-12-27 on Windows 11 x64 26300 using installed CPython 3.15.3,
 Tk, SQLite FTS5 and PyInstaller 6.22.3. Runtime Python package dependency
@@ -33,7 +33,7 @@ The packaged CLI can be tested against synthetic PDF, TXT, CSV as documented.
 Recheck every dependency notice before public distribution; this is an unsigned
 private development preview, not a stable installer.
 
-## Optional PDF page viewer (next development version)
+## 0.2.0-dev PDF page viewer and local OCR
 
 Source users may explicitly install the `preview` extra in their project-local
 Python environment. Do not install globally. The indexed text inspector remains
@@ -57,7 +57,9 @@ requested. For the Windows onedir worker build, stage the verified wheel in the
 isolated DEPS directory and add `--collect-all pypdfium2 --collect-all
 pypdfium2_raw --copy-metadata pypdfium2`. Include all original license files
 again in the distributable notices. The GUI and CLI themselves do not import
-PDFium. No PIL dependency is needed for PNG encoding. Verify the final worker
+PDFium. Copy the pypdfium2 distribution metadata into each so the OCR receipt
+can record the renderer version; do not copy the PDFium DLL into either UI
+process distribution. No PIL dependency is needed for PNG encoding. Verify the final worker
 includes its PDFium DLL, version metadata and dependency license tree, and test
 its exact frozen `--preview` route on Windows before a release. No claim of
 frozen/package qualification is made by source-only tests.
@@ -83,3 +85,41 @@ synthetic two-color PDF test with exact source text locators:
 This opt-in test requires the renderer in the worker distribution. It checks
 page two from search, page one navigation, pixel content via Tk, zoom, stale
 hash rejection, and plain-text fallback. Do not run on a user's occupied desktop.
+
+
+## Exact 0.2.0-dev build plan (before native frozen qualification)
+
+Use the clean, independently reviewed integration commit in a fresh output
+directory. Existing project-local dependencies only: pypdf 6.21.4 and the
+SHA-256 verified pypdfium2 wheel above; do not install packages globally or
+change PATH. Build three onedir distributions with the installed pinned
+PyInstaller 6.22.3; pass explicit `--distpath`, `--workpath`, and `--specpath`
+inside that output directory. Set TEMP/TMP and PyInstaller config cache to its
+owned scratch. Use the baseline commands above with these exact changes:
+
+- All: add the project-local PDFium wheel extraction directory via
+  `--paths PREVIEW_DEPS`; keep the pinned pypdf directory and baseline excludes.
+- Worker: add `--collect-all pypdfium2 --collect-all pypdfium2_raw --copy-metadata pypdfium2`.
+  Verify the worker includes the version metadata, the PDFium DLL, and license
+  tree. This same complete worker is duplicated under cli/worker; compare all
+  relative paths and bytes.
+- GUI and CLI: add `--copy-metadata pypdfium2 --exclude-module pypdfium2 --exclude-module pypdfium2_raw`;
+  verify dist-info metadata remains present for OCR provenance and no PDFium DLL
+  is reachable in either process distribution.
+- Retain the complete original dependency notices from both wheels under
+  a separate notices directory, including every PDFium BUILD_LICENSES file.
+  Compare those files to the verified wheel, not merely their names. Preserve
+  normal bundled Python/Tcl/Tk and PyInstaller notices from the private baseline
+  distribution and inspect the exact selected runtime dependencies again.
+- Compose exactly the same worker/GUI/CLI layout as above; no installer or
+  signing, no global changes, no Tesseract executable/model/runtime DLLs, no
+  OpenDataLoader JAR or Java runtime. OCR uses only a trusted explicit installed
+  local Tesseract configuration; optional layout route fails closed on Windows.
+
+Version 0.2.0-dev corresponds to package metadata 0.2.0.dev0. Record exact source
+commit/tree and every distributed file SHA-256/size in a manifest. Include
+notices and documentation, never fixtures, personal source text, or build caches.
+Qualify frozen CLI help, scan, bounded search status, explicit OCR and repeat;
+run the app-owned synthetic baseline, exact-page preview and OCR GUI smoke paths
+on a free controlled Windows desktop, or an approved guest with exact local OCR
+dependencies. Native source and headless UI tests are not packaged acceptance.

@@ -275,7 +275,7 @@ def enrich_pdf_ocr(
     else:
         result["status"] = "needs_ocr"
     new_warnings = list(warnings)
-    summary = (f"{OCR_WARNING_PREFIX} {len(done)} originally empty page(s) completed; "
+    summary = (f"{OCR_WARNING_PREFIX} {len(done)} page(s) with no native extracted text completed; "
                f"{len(remaining_pages)} pending; {len(unresolved)} still have no recognized text.")
     if has_truncation:
         summary += " Some OCR text was truncated by extraction limits."

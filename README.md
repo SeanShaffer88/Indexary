@@ -8,7 +8,7 @@ maintains a private library. Original documents stay where they are. The
 initial development version does not edit documents or run embedded content,
 and does not use online services.
 
-## Development preview
+## 0.2.0-dev private development preview
 
 Python 3.11+ with Tk and SQLite FTS5, plus pypdf 6.21.4 for PDF text. The source
 distribution is MIT licensed; pypdf is BSD-3-Clause. Office Open XML
@@ -47,6 +47,19 @@ Use `--include-path` only when the export should also contain private path and
 source metadata. The default export still contains all extracted text and
 locators: review it before sharing. The parser's 64 MiB file cap and 45-second
 deadline intentionally stop overly large or unresponsive documents. Windows
-memory isolation is not claimed. OCR, embedded rendered PDF/Office previews,
-nested archive extraction and page-accurate external viewer navigation are
-future work. The app shows the extracted passage and its real locator.
+memory isolation is not claimed. The app shows the extracted passage and its real locator.
+
+This preview adds bounded search recovery after indexed files move or change,
+an optional on-demand original PDF page viewer, and explicit local Tesseract OCR
+for selected PDF pages with no native extracted text. Any native text, including
+a typed header or footer beside a scanned image, excludes that page from OCR.
+Recognition errors are possible. OCR needs an explicitly selected installed
+engine/model; nothing downloads or installs them. See [OCR setup](docs/OCR-GUI.md).
+
+Use the optional project-local preview dependency, pinned pypdfium2 5.16.1, for
+PDF rendering. Experimental PDF geometry metadata is available only through the
+explicit qualified Linux-only layout route; Windows intentionally refuses it
+and keeps the native text index. See [PDF layout limits](docs/PDF-LAYOUT-EXPERIMENT.md).
+Office rendering, mixed-page OCR, nested archive extraction and page-accurate
+external viewer navigation remain future work. This is an unsigned private
+development preview, not a stable installer.

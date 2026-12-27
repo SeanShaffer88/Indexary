@@ -668,7 +668,7 @@ class IndexaryWindow:
             detail += "\n" + one_line("; ".join(str(w) for w in warnings[:3]),140)
         empty, completed = ocr_page_counts(doc)
         if empty:
-            detail += f"\nOCR: {len(completed)} of {len(empty)} textless pages checked."
+            detail += f"\nOCR: {len(completed)} of {len(empty)} pages with no native text checked."
             if completed == empty and doc.get("status") == "needs_ocr":
                 detail += " No text recognized; OCR was attempted."
         self.detail_var.set(detail)
@@ -864,7 +864,7 @@ class IndexaryWindow:
         self.cancel_button.configure(text="Cancel OCR", state="normal")
         self.progress.configure(mode="indeterminate")
         self.progress.start(65)
-        self.scan_var.set(f"Recognizing up to {min(len(pages), OCR_PASS_PAGES)} of {len(pages)} textless PDF pages locally. Original unchanged.")
+        self.scan_var.set(f"Recognizing up to {min(len(pages), OCR_PASS_PAGES)} of {len(pages)} PDF pages with no native extracted text locally. Original unchanged.")
         self._update_action_states()
         def work() -> None:
             try:

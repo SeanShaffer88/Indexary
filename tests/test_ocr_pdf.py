@@ -144,6 +144,45 @@ try {
                              f"document-{doc_id}.json"}
             self.assertTrue(all(p.name in allowed_files for p in library_path.rglob("*") if p.is_file()))
 
+            # An image-only scan with an added tiny native header is a mixed
+            # page. The MVP deliberately refuses to OCR it, even though its
+            # image text remains inaccessible to native extraction.
+            from pypdf import PdfWriter
+            from pypdf.generic import DictionaryObject, NameObject, DecodedStreamObject
+            from unittest.mock import patch
+            mixed = root / "mixed.pdf"
+            overlay_writer = PdfWriter()
+            overlay = overlay_writer.add_blank_page(700, 410)
+            font = DictionaryObject({NameObject("/Type"): NameObject("/Font"),
+                                     NameObject("/Subtype"): NameObject("/Type1"),
+                                     NameObject("/BaseFont"): NameObject("/Helvetica")})
+            overlay[NameObject("/Resources")] = DictionaryObject({
+                NameObject("/Font"): DictionaryObject({NameObject("/F1"): overlay_writer._add_object(font)})})
+            native_content = DecodedStreamObject()
+            native_content.set_data(b"BT /F1 8 Tf 8 400 Td (Typed header) Tj ET")
+            overlay[NameObject("/Contents")] = overlay_writer._add_object(native_content)
+            with page.open("rb") as original_pdf:
+                mixed_writer = PdfWriter()
+                original_page = PdfReader(original_pdf).pages[0]
+                original_page.merge_page(overlay)
+                mixed_writer.add_page(original_page)
+                with mixed.open("wb") as f:
+                    mixed_writer.write(f)
+            mixed_original = mixed.read_bytes()
+            with Library(root / "mixed-index") as library:
+                self.assertEqual(library.scan([mixed])["indexed"], 1)
+                mixed_id = library.list_documents()[0]["id"]
+                native = library.get_document(mixed_id)
+                self.assertIn("Typed header", native["sections"][0]["text"])
+                self.assertFalse(native["metadata"].get("pages_without_text"))
+                self.assertFalse(library.search('"SYNTHETIC ARCHIVE"'))
+                with patch("indexary.ocr_pdf.enrich_pdf_ocr") as helper:
+                    self.assertEqual(library.enrich_pdf_ocr(mixed_id, provider), native)
+                helper.assert_not_called()
+                self.assertFalse(library.search('"SYNTHETIC ARCHIVE"'))
+            self.assertEqual(mixed.read_bytes(), mixed_original)
+
+
 
 
 if __name__ == "__main__":
