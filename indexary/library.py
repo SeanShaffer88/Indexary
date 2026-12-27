@@ -22,6 +22,10 @@ APPLICATION_ID = 0x494E4458  # ASCII INDX
 MAX_RECORD_BYTES = 32 * 1024 * 1024
 EXTRACT_TIMEOUT_SECONDS = 45
 MAX_SCAN_FILES = 100_000
+# FTS candidates are passages, not documents. Bound both fetched rows and
+# repeated rank queries after stale-document removal, even at a small limit.
+MAX_SEARCH_CANDIDATE_ROWS = 5000
+MAX_SEARCH_QUERY_PASSES = 32
 STAT_REPARSE = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
 STATUSES = {"ok", "partial", "needs_ocr", "unsupported", "error"}
 
@@ -573,9 +577,22 @@ class Library:
         return result
 
     def search(self, query: str, fmt: str | None = None, limit: int = 100) -> list[dict]:
+        """Compatibility API; callers needing completeness use search_with_status."""
+        return self.search_with_status(query, fmt, limit)["results"]
+
+    def search_with_status(self, query: str, fmt: str | None = None, limit: int = 100) -> dict:
+        """Return fresh hits and whether the requested limit was satisfied.
+
+        complete is False only when the bounded stale-recovery work ends without
+        establishing the top requested number of hits or exhausting the query.
+        It does not assert an exhaustive library scan or protect against files
+        changing after their observed metadata was checked.
+        """
         expression = _match_query(query.strip())
+        response = {"results": [], "complete": True, "candidate_rows_checked": 0,
+                    "stale_documents_removed": 0}
         if not expression:
-            return []
+            return response
         limit = max(1, min(1000, int(limit)))
         fmt = fmt.lower().lstrip(".") if fmt else None
         params = [expression]
@@ -583,33 +600,56 @@ class Library:
         if fmt:
             clause = " AND d.format=?"
             params.append(fmt)
-        params.append(min(5000, limit * 5))
-        rows = self.conn.execute("""
+        statement = """
             SELECT d.id,d.name,d.path,d.format,d.status,d.sha256,d.size_bytes,d.mtime_ns,d.stale_reason, f.label AS result_label, substr(f.text,1,65536) AS result_text, length(f.text)>65536 AS text_truncated,
                    f.locator AS result_locator,
-                   substr(snippet(sections_fts, 2, '', '', ' … ', 30),1,2048) AS result_snippet,
+                   substr(snippet(sections_fts, 2, '', '', ' . ', 30),1,2048) AS result_snippet,
                    bm25(sections_fts, 0, 1.5, 1.0, 2.0, 0) AS rank
             FROM sections_fts f JOIN documents d ON d.id=f.doc_id
             WHERE sections_fts MATCH ? AND d.stale_reason=''
-        """ + clause + " ORDER BY rank,d.id LIMIT ?", params).fetchall()
-        results = []
+        """ + clause + " ORDER BY rank,d.id,f.rowid LIMIT ?"
+        # Cache freshness per indexed revision, not just per document number.
+        # A concurrent rescan may reuse the same id for changed content.
+        checked: dict[tuple, bool] = {}
         stale_ids = set()
-        checked = set()
-        for row in rows:
-            doc_id = row["id"]
-            if doc_id not in checked:
-                checked.add(doc_id)
-                if self._check_stale(row):
-                    stale_ids.add(doc_id)
-            if doc_id in stale_ids:
-                continue
-            results.append({"id": doc_id, "name": row["name"], "path": row["path"], "format": row["format"],
-                            "label": row["result_label"], "snippet": row["result_snippet"],
-                            "locator": json.loads(row["result_locator"]), "text": row["result_text"],
-                            "score": row["rank"], "status": row["status"], "text_truncated": bool(row["text_truncated"])})
-            if len(results) >= limit:
+        response["complete"] = False
+        for _ in range(MAX_SEARCH_QUERY_PASSES):
+            allowance = min(limit * 5, MAX_SEARCH_CANDIDATE_ROWS - response["candidate_rows_checked"])
+            if allowance <= 0:
                 break
-        return results
+            rows = self.conn.execute(statement, [*params, allowance]).fetchall()
+            response["candidate_rows_checked"] += len(rows)
+            results = []
+            stale_in_batch = False
+            for row in rows:
+                doc_id = row["id"]
+                revision = (doc_id, row["path"], row["sha256"], row["size_bytes"],
+                            row["mtime_ns"], row["stale_reason"])
+                if revision not in checked:
+                    checked[revision] = self._check_stale(row)
+                if checked[revision]:
+                    stale_ids.add(doc_id)
+                    stale_in_batch = True
+                    continue
+                results.append({"id": doc_id, "name": row["name"], "path": row["path"], "format": row["format"],
+                                "label": row["result_label"], "snippet": row["result_snippet"],
+                                "locator": json.loads(row["result_locator"]), "text": row["result_text"],
+                                "score": row["rank"], "status": row["status"],
+                                "text_truncated": bool(row["text_truncated"])})
+                if len(results) >= limit:
+                    break
+            response["results"] = results
+            response["stale_documents_removed"] = len(stale_ids)
+            if not stale_in_batch:
+                # Reaching the limit is sufficient. A short, stale-free batch
+                # establishes exhaustiveness; a full budget-limited batch does not.
+                response["complete"] = len(results) >= limit or len(rows) < allowance
+                break
+            # _check_stale purges all passages for a stale document, possibly
+            # changing BM25 ranks for survivors. Requery from the beginning, not
+            # OFFSET through the mutated result set. If allowance/passes run
+            # out, retain only the checked live matches and signal incomplete.
+        return response
 
     def list_documents(self) -> list[dict]:
         # Check known source metadata in bounded batches, then perform a grouped

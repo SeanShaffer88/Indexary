@@ -79,6 +79,105 @@ class LibraryTests(unittest.TestCase):
         self.assertTrue(self.lib.list_documents()[0]["stale"])
         self.assertFalse(self.lib.search("different"))
 
+    def ranked_csv_fixture(self, count):
+        stale = self.write("short.csv", "mintneedle\n" * count)
+        live = self.write("long.csv", "header\n" + "mintneedle " + "unrelated " * 60 + "\n")
+        original = (stale.read_bytes(), live.read_bytes())
+        self.assertEqual(self.lib.scan([stale, live])["indexed"], 2)
+        # Verify the rank premise against real FTS5, not insertion order.
+        rows = self.lib.conn.execute("""
+            SELECT d.name, bm25(sections_fts,0,1.5,1.0,2.0,0) AS rank
+            FROM sections_fts f JOIN documents d ON d.id=f.doc_id
+            WHERE sections_fts MATCH ? ORDER BY rank,d.id
+        """, ('"mintneedle"',)).fetchall()
+        self.assertEqual(len(rows), count + 1)
+        self.assertEqual([row["name"] for row in rows], [stale.name] * count + [live.name])
+        self.assertLess(rows[count-1]["rank"], rows[count]["rank"])
+        return stale, live, original
+
+    def assert_fresh_ranked_csv(self, moved, count, limit):
+        stale, live, original = self.ranked_csv_fixture(count)
+        if moved:
+            source = stale.rename(stale.with_suffix(".moved"))
+            expected = original[0]
+        else:
+            stale.write_text("changed,not previously indexed\n", encoding="utf-8")
+            source = stale
+            expected = source.read_bytes()
+        report = self.lib.search_with_status("mintneedle", fmt="csv", limit=limit)
+        self.assertTrue(report["complete"])
+        self.assertEqual(report["stale_documents_removed"], 1)
+        first = report["results"]
+        self.assertEqual(len(first), 1)
+        self.assertEqual(first[0]["name"], live.name)
+        self.assertEqual(first[0]["locator"], {"row":2,"line_start":2,"line_end":2})
+        self.assertEqual(first, self.lib.search("mintneedle", fmt="csv", limit=limit))
+        self.assertEqual(source.read_bytes(), expected)
+        self.assertEqual(live.read_bytes(), original[1])
+        self.assertTrue(next(row for row in self.lib.list_documents() if row["name"] == stale.name)["stale"])
+
+    def test_first_search_moved_ranked_source(self):
+        self.assert_fresh_ranked_csv(True, 6, 1)
+
+    def test_first_search_changed_ranked_source(self):
+        self.assert_fresh_ranked_csv(False, 6, 1)
+
+    def test_gui_limit_first_search_moved_ranked_source(self):
+        self.assert_fresh_ranked_csv(True, 1001, 200)
+
+    def test_all_stale_ranked_sources(self):
+        stale, live, originals = self.ranked_csv_fixture(6)
+        first_moved = stale.rename(stale.with_suffix(".moved"))
+        second_moved = live.rename(live.with_suffix(".moved"))
+        self.assertFalse(self.lib.search("mintneedle", limit=1))
+        self.assertFalse(self.lib.search("mintneedle", limit=1))
+        self.assertEqual(first_moved.read_bytes(), originals[0])
+        self.assertEqual(second_moved.read_bytes(), originals[1])
+
+    def test_stale_search_recovery_budget_is_explicit(self):
+        stale, live, originals = self.ranked_csv_fixture(6)
+        moved = stale.rename(stale.with_suffix(".moved"))
+        with patch("indexary.library.MAX_SEARCH_CANDIDATE_ROWS", 5):
+            result = self.lib.search_with_status("mintneedle", limit=1)
+        self.assertEqual(result, {"results": [], "complete": False,
+                                  "candidate_rows_checked": 5, "stale_documents_removed": 1})
+        repeat = self.lib.search_with_status("mintneedle", limit=1)
+        self.assertTrue(repeat["complete"])
+        self.assertEqual(repeat["results"][0]["name"], live.name)
+        self.assertEqual(moved.read_bytes(), originals[0])
+        self.assertEqual(live.read_bytes(), originals[1])
+
+    def test_stale_search_recovery_pass_limit_is_explicit(self):
+        stale, live, _ = self.ranked_csv_fixture(6)
+        stale.rename(stale.with_suffix(".moved"))
+        with patch("indexary.library.MAX_SEARCH_QUERY_PASSES", 1):
+            result = self.lib.search_with_status("mintneedle", limit=1)
+        self.assertFalse(result["complete"])
+        self.assertEqual(result["results"], [])
+        self.assertEqual(result["stale_documents_removed"], 1)
+        self.assertTrue(self.lib.search_with_status("mintneedle", limit=1)["complete"])
+
+    def test_partial_results_keep_only_verified_passages(self):
+        stale, live, _ = self.ranked_csv_fixture(2)
+        stale.rename(stale.with_suffix(".moved"))
+        with patch("indexary.library.MAX_SEARCH_CANDIDATE_ROWS", 3):
+            result = self.lib.search_with_status("mintneedle", limit=5)
+        self.assertFalse(result["complete"])
+        self.assertEqual(result["candidate_rows_checked"], 3)
+        self.assertEqual([row["name"] for row in result["results"]], [live.name])
+        self.assertEqual(result["results"][0]["locator"]["row"], 2)
+
+    def test_empty_query_status_and_all_stale_exhaustion(self):
+        stale, live, _ = self.ranked_csv_fixture(6)
+        stale.rename(stale.with_suffix(".moved"))
+        live.rename(live.with_suffix(".moved"))
+        result = self.lib.search_with_status("mintneedle", limit=1)
+        self.assertTrue(result["complete"])
+        self.assertEqual(result["results"], [])
+        self.assertEqual(result["stale_documents_removed"], 2)
+        self.assertEqual(result["candidate_rows_checked"], 6)
+        self.assertTrue(self.lib.search_with_status("")["complete"])
+
     def test_duplicate_and_format_filter(self):
         p = self.write("one.txt", "same indexed phrase")
         q = self.write("two.md", "same indexed phrase")
