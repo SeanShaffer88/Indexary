@@ -1,0 +1,38 @@
+# Optional offline OCR provider (experimental)
+
+OCR is opt-in and accepts one rendered PNG page. Indexary does not install, discover, update, or download the engine, language data, or models; it does not send pixels or text to a remote service. The existing extractor is primary: use OCR only on a PDF page without meaningful text, or an explicitly selected raster image. Do not replace valid PDF text, interpret OCR output as guaranteed transcription, or silently duplicate searchable sections. Store PDF page locator and OCR provenance (provider/version/model hash/language and renderer identity). Treat no_text, unavailable, timeout, failed, invalid_image, limit, and cancelled as distinct outcomes; none is successful recognized text. Retain existing text and expose partial/unavailable state for failed pages. Existing documents do not refresh automatically when OCR becomes available; explicit provider-policy change plus targeted rescan is required.
+
+## Integration API
+
+    from pathlib import Path
+    from indexary.ocr import TesseractOCR
+
+    provider = TesseractOCR(Path(r"C:\Program Files\Tesseract-OCR\tesseract.exe"),
+                            Path(r"C:\Program Files\Tesseract-OCR\tessdata"),
+                            "eng")
+    capability = provider.capability()
+    if capability.available:
+        result = provider.recognize_png(rendered_png, timeout=10, cancel=cancel_callback)
+        if result.status == "ok":
+            # Index only this actual page's text with OCR provenance.
+            pass
+
+The configured executable and model must be explicitly trusted local paths. Do not infer them from documents, PATH or untrusted metadata. Capability identifies engine/model file hashes and verifies Tesseract 5 version. A capability check is not proof recognition actually works. The caller should check capability once at the start of an explicit scan session, use a cumulative document/page/time budget, call one page at a time with the remaining time, and respect the existing extraction section and text cap. Capability and model bundle changes require explicit refresh/provenance handling. No bundled dependency or installation in this change.
+
+PNG framing, CRC, max 16 MiB input, 4096 max edge, 12 million maximum pixels, 8192 max chunks and recognized pixel formats are validated. Animated PNG rejected, ancillary metadata removed before sending to decoder; transparency retained. Native still parses compressed pixels and is not security sandboxed. Tesseract reads PNG via stdin and returns plain UTF-8 text via stdout; no document pathname, persistent OCR raster, shell, or arbitrary model options. Direct subprocess stdout is limited to 256 KiB and stderr to 32 KiB, page timeout 20 seconds max, polling cancellation, direct child terminated on failure. One OpenMP thread, sanitized runtime environment. This bounds process/I/O but is **not** an OS memory quota, network sandbox, descendant process supervisor, hard filesystem quota, or defense against untrusted executables. Native parser/engine must remain trusted and independently maintained. No network tracing was performed; code has no networking/downloader or URL argument route.
+
+## Windows native proof and repeat
+
+At qualification on Windows, Toolbox OcrBatch route points to Tesseract OCR v5.4.0.20240606/Leptonica1.84.1, installed English and OSD models, engine SHA256 BABB405F4366B480D02CD8FF2BAC8D497170F6C1711CE6F3D5D8BF0FB7FA6ED9, English traineddata SHA256 7D4322BD2A7749724879683FC3912CB542F19906C83BCC1A52132556427170B2.
+
+    $env:INDEXARY_TEST_TESSERACT = 'C:\Program Files\Tesseract-OCR\tesseract.exe'
+    $env:INDEXARY_TEST_TESSDATA = 'C:\Program Files\Tesseract-OCR\tessdata'
+    python -m unittest discover -s tests -p test_ocr.py -v
+
+Without those explicit paths the real engine test skips, not passes. Actual Windows offscreen generated 1400 x 820 grayscale/white contrast text fixture recognized all invented text lines (blank-line separation preserved), blank PNG yields no_text, original bytes unchanged, explicit cancel returns cancelled. Six other tests cover process limits with actual Python children, unavailable provider, path/language config, PNG boundaries and metadata removal, failure semantics and provenance. No personal document or desktop capture used. This is provider qualification; PDF rendering, indexing, refresh and GUI/packaged OCR acceptance are separate.
+
+## Licensing
+
+Tesseract engine is Apache-2.0: https://github.com/tesseract-ocr/tesseract/blob/main/LICENSE
+Official model repository is Apache-2.0: https://github.com/tesseract-ocr/tessdata/blob/main/LICENSE
+Installed Windows package has Apache-2.0 notice in doc/LICENSE; its exact third-party runtime binaries have separate licenses and their distribution terms/signatures have not been comprehensively reviewed. Use the already installed user-configured dependency; **do not redistribute it or models** with Indexary from this proof. If a future release bundles OCR, verify exact upstream archive/model origin/hash and all dependency notices/licenses first.
