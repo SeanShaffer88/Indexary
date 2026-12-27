@@ -1,0 +1,36 @@
+# Optional local OCR in Indexary
+
+OCR is an explicit action on a selected, nonstale PDF containing pages where
+normal PDF text extraction found no text. Existing extracted text remains
+separate; OCR text can contain recognition errors. The original is not changed.
+
+1. Index a PDF as usual, then choose it in Library or Search.
+2. Choose **OCR missing text (N)…** in the source inspector. The dialog says
+   how many pages remain and how many (at most eight) can run in this pass.
+3. Choose a trusted installed Tesseract executable, its local `tessdata`
+   directory, and one installed recognition language code (such as `eng`).
+   The known conventional Windows install path is suggested only if present
+   when the dialog is explicitly opened. No tool discovery, installation or
+   network activity occurs. Start OCR explicitly authorizes that executable.
+4. **Start OCR** begins an indeterminate progress display. **Cancel OCR** stops
+   the pass; the library publishes only a successfully completed pass. If a
+   source changes during setup, reopen OCR to confirm the current index record.
+5. Search recognized terms or choose the separate `PDF page N (OCR)` section.
+   The inspector flags OCR-generated text, and the end-of-pass status reports
+   checked pages, pages with recognized text, and remaining eligible pages.
+   A completed page with no text recognized is not a promise that the page
+   is empty. Repeat the explicit action for any remaining pages.
+
+OCR processing is optional and local; the PDF renderer and installed
+Tesseract model must be available. Tesseract is not silently bundled or
+installed. Native regular document extraction and the PDF preview remain
+available separately. OCR, indexing, and visual render work are not launched
+concurrently through the same window's controls.
+
+Verification: `python -m unittest discover -s tests -p test_ocr_ui.py -v` exercises
+production GUI action/queue/cancel/refresh methods using synthetic canonical
+records and mock Tk widgets plus mock local provider/library. It checks
+eligibility, recognized versus native labeling, changed-record refusal and
+no provider invocation after cancelled setup. This is source-state evidence,
+not native visual/keyboard or packaged OCR qualification; those require the
+integrated worker and a controlled synthetic image-only PDF on Windows.
