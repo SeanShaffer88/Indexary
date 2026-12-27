@@ -26,6 +26,7 @@ MAX_SCAN_FILES = 100_000
 # repeated rank queries after stale-document removal, even at a small limit.
 MAX_SEARCH_CANDIDATE_ROWS = 5000
 MAX_SEARCH_QUERY_PASSES = 32
+MAX_SEARCH_BATCH_ROWS = 2500  # reserve half the total budget for recovery
 STAT_REPARSE = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
 STATUSES = {"ok", "partial", "needs_ocr", "unsupported", "error"}
 
@@ -587,10 +588,13 @@ class Library:
         establishing the top requested number of hits or exhausting the query.
         It does not assert an exhaustive library scan or protect against files
         changing after their observed metadata was checked.
+        candidate_rows_fetched counts actual retrieved passage rows, including
+        repeated rows after a requery; stale_documents_detected counts distinct
+        document IDs observed stale, not confirmed deletion (a rescan may win).
         """
         expression = _match_query(query.strip())
-        response = {"results": [], "complete": True, "candidate_rows_checked": 0,
-                    "stale_documents_removed": 0}
+        response = {"results": [], "complete": True, "candidate_rows_fetched": 0,
+                    "stale_documents_detected": 0}
         if not expression:
             return response
         limit = max(1, min(1000, int(limit)))
@@ -614,11 +618,12 @@ class Library:
         stale_ids = set()
         response["complete"] = False
         for _ in range(MAX_SEARCH_QUERY_PASSES):
-            allowance = min(limit * 5, MAX_SEARCH_CANDIDATE_ROWS - response["candidate_rows_checked"])
+            allowance = min(limit * 5, MAX_SEARCH_BATCH_ROWS,
+                            MAX_SEARCH_CANDIDATE_ROWS - response["candidate_rows_fetched"])
             if allowance <= 0:
                 break
             rows = self.conn.execute(statement, [*params, allowance]).fetchall()
-            response["candidate_rows_checked"] += len(rows)
+            response["candidate_rows_fetched"] += len(rows)
             results = []
             stale_in_batch = False
             for row in rows:
@@ -639,7 +644,7 @@ class Library:
                 if len(results) >= limit:
                     break
             response["results"] = results
-            response["stale_documents_removed"] = len(stale_ids)
+            response["stale_documents_detected"] = len(stale_ids)
             if not stale_in_batch:
                 # Reaching the limit is sufficient. A short, stale-free batch
                 # establishes exhaustiveness; a full budget-limited batch does not.

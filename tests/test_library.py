@@ -106,7 +106,7 @@ class LibraryTests(unittest.TestCase):
             expected = source.read_bytes()
         report = self.lib.search_with_status("mintneedle", fmt="csv", limit=limit)
         self.assertTrue(report["complete"])
-        self.assertEqual(report["stale_documents_removed"], 1)
+        self.assertEqual(report["stale_documents_detected"], 1)
         first = report["results"]
         self.assertEqual(len(first), 1)
         self.assertEqual(first[0]["name"], live.name)
@@ -140,7 +140,7 @@ class LibraryTests(unittest.TestCase):
         with patch("indexary.library.MAX_SEARCH_CANDIDATE_ROWS", 5):
             result = self.lib.search_with_status("mintneedle", limit=1)
         self.assertEqual(result, {"results": [], "complete": False,
-                                  "candidate_rows_checked": 5, "stale_documents_removed": 1})
+                                  "candidate_rows_fetched": 5, "stale_documents_detected": 1})
         repeat = self.lib.search_with_status("mintneedle", limit=1)
         self.assertTrue(repeat["complete"])
         self.assertEqual(repeat["results"][0]["name"], live.name)
@@ -154,7 +154,7 @@ class LibraryTests(unittest.TestCase):
             result = self.lib.search_with_status("mintneedle", limit=1)
         self.assertFalse(result["complete"])
         self.assertEqual(result["results"], [])
-        self.assertEqual(result["stale_documents_removed"], 1)
+        self.assertEqual(result["stale_documents_detected"], 1)
         self.assertTrue(self.lib.search_with_status("mintneedle", limit=1)["complete"])
 
     def test_partial_results_keep_only_verified_passages(self):
@@ -163,7 +163,7 @@ class LibraryTests(unittest.TestCase):
         with patch("indexary.library.MAX_SEARCH_CANDIDATE_ROWS", 3):
             result = self.lib.search_with_status("mintneedle", limit=5)
         self.assertFalse(result["complete"])
-        self.assertEqual(result["candidate_rows_checked"], 3)
+        self.assertEqual(result["candidate_rows_fetched"], 3)
         self.assertEqual([row["name"] for row in result["results"]], [live.name])
         self.assertEqual(result["results"][0]["locator"]["row"], 2)
 
@@ -174,9 +174,80 @@ class LibraryTests(unittest.TestCase):
         result = self.lib.search_with_status("mintneedle", limit=1)
         self.assertTrue(result["complete"])
         self.assertEqual(result["results"], [])
-        self.assertEqual(result["stale_documents_removed"], 2)
-        self.assertEqual(result["candidate_rows_checked"], 6)
+        self.assertEqual(result["stale_documents_detected"], 2)
+        self.assertEqual(result["candidate_rows_fetched"], 6)
         self.assertTrue(self.lib.search_with_status("")["complete"])
+
+    def test_stale_mark_cas_preserves_concurrently_reindexed_document(self):
+        source = self.write("replace.csv", "mintneedle oldtext\n" * 6)
+        self.assertEqual(self.lib.scan([source])["indexed"], 1)
+        before = self.lib.list_documents()[0]
+        replacement = "heading\nnew row\nmintneedle fresh replacement text\n"
+        source.write_text(replacement, encoding="utf-8")
+        original_mark = self.lib._mark_stale
+        replayed = []
+
+        def interleave(row, reason):
+            # A real separate SQLite connection reindexes after the query
+            # read the old revision, before its conditional stale update.
+            self.assertEqual(row["sha256"], before["sha256"])
+            with Library(self.workspace, reconcile=False) as writer:
+                self.assertEqual(writer.scan([source])["indexed"], 1)
+                now = writer.list_documents()[0]
+                self.assertEqual(now["id"], before["id"])
+                self.assertNotEqual(now["sha256"], before["sha256"])
+                replayed.append(now["sha256"])
+            original_mark(row, reason)
+
+        with patch.object(self.lib, "_mark_stale", side_effect=interleave):
+            report = self.lib.search_with_status("mintneedle", limit=1)
+        self.assertEqual(len(replayed), 1)
+        self.assertTrue(report["complete"])
+        self.assertEqual(report["stale_documents_detected"], 1)
+        self.assertEqual(len(report["results"]), 1)
+        hit = report["results"][0]
+        self.assertEqual(hit["id"], before["id"])
+        self.assertEqual(hit["locator"], {"row":3,"line_start":3,"line_end":3})
+        self.assertIn("fresh replacement text", hit["text"])
+        self.assertNotIn("oldtext", hit["text"])
+        self.assertFalse(self.lib.search("oldtext"))
+        self.assertEqual(self.lib.list_documents()[0]["sha256"], replayed[0])
+        self.assertFalse(self.lib.list_documents()[0]["stale"])
+        self.assertEqual(source.read_text("utf-8"), replacement)
+        record = self.lib.get_document(before["id"])
+        self.assertFalse(record["stale"])
+        self.assertEqual(record["source"]["sha256"], replayed[0])
+        self.assertEqual(json.loads((self.workspace / "records" / f"document-{before['id']}.json").read_text("utf-8")), record)
+
+    def test_refill_reranks_equal_score_passages_stably(self):
+        stale = self.write("stale.csv", "mintneedle\n" * 8)
+        live = self.write("live.csv", ("mintneedle " + "unrelated " * 30 + "\n") * 3)
+        self.assertEqual(self.lib.scan([stale, live])["indexed"], 2)
+        old_score = self.lib.conn.execute("""
+            SELECT bm25(sections_fts,0,1.5,1.0,2.0,0) AS rank
+            FROM sections_fts f JOIN documents d ON d.id=f.doc_id
+            WHERE sections_fts MATCH ? AND d.name=? ORDER BY rank,d.id,f.rowid LIMIT 1
+        """, ('"mintneedle"', live.name)).fetchone()["rank"]
+        stale.rename(stale.with_suffix(".moved"))
+        report = self.lib.search_with_status("mintneedle", limit=3)
+        self.assertTrue(report["complete"])
+        self.assertEqual(report["stale_documents_detected"], 1)
+        hits = report["results"]
+        self.assertEqual([hit["locator"]["row"] for hit in hits], [1,2,3])
+        self.assertEqual(len({hit["score"] for hit in hits}), 1)
+        self.assertNotEqual(hits[0]["score"], old_score)
+        self.assertEqual(hits, self.lib.search("mintneedle", limit=3))
+
+    def test_max_limit_reserves_fresh_rank_refetch_budget(self):
+        stale, live, originals = self.ranked_csv_fixture(5001)
+        moved = stale.rename(stale.with_suffix(".moved"))
+        report = self.lib.search_with_status("mintneedle", limit=1000)
+        self.assertTrue(report["complete"])
+        self.assertLessEqual(report["candidate_rows_fetched"], 5000)
+        self.assertEqual([hit["name"] for hit in report["results"]], [live.name])
+        self.assertEqual(report["results"][0]["locator"]["row"], 2)
+        self.assertEqual(report["results"], self.lib.search("mintneedle", limit=1000))
+        self.assertEqual(moved.read_bytes(), originals[0])
 
     def test_duplicate_and_format_filter(self):
         p = self.write("one.txt", "same indexed phrase")
