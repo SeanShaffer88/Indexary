@@ -52,6 +52,45 @@ class SchemaTests(unittest.TestCase):
             p._parse(json.dumps(valid).encode(),1)
 
 
+@unittest.skipUnless(sys.platform == "win32", "Actual Windows fail-closed path")
+class WindowsFailClosedTests(unittest.TestCase):
+    def test_windows_optional_provider_refused_preserves_native_text(self):
+        from pypdf import PdfWriter
+        from pypdf.generic import DictionaryObject, NameObject, DecodedStreamObject
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            source, jar = root / "sentinel.pdf", root / "not-an-engine.jar"
+            writer = PdfWriter()
+            page = writer.add_blank_page(612, 792)
+            font = DictionaryObject({NameObject("/Type"): NameObject("/Font"),
+                                     NameObject("/Subtype"): NameObject("/Type1"),
+                                     NameObject("/BaseFont"): NameObject("/Helvetica")})
+            page[NameObject("/Resources")] = DictionaryObject({
+                NameObject("/Font"): DictionaryObject({NameObject("/F1"): writer._add_object(font)})})
+            contents = DecodedStreamObject()
+            contents.set_data(b"BT /F1 12 Tf 72 720 Td (Windows layout sentinel) Tj ET")
+            page[NameObject("/Contents")] = writer._add_object(contents)
+            with source.open("wb") as f:
+                writer.write(f)
+            original = source.read_bytes()
+            sha = hashlib.sha256(original).hexdigest()
+            jar.write_bytes(b"SYNTHETIC NOT AN EXECUTABLE")
+            with Library(root / "library") as lib:
+                with patch.object(p.subprocess, "Popen") as launch:
+                    with self.assertRaisesRegex(p.LayoutError, "not qualified"):
+                        p.extract_layout(source, jar, lib.workspace, 1, sha, lambda:None)
+                    launch.assert_not_called()
+                report = lib.scan([source], pdf_layout_jar=jar)
+                self.assertEqual(report["indexed"], 1)
+                self.assertEqual(report["layout_errors"], 1)
+                hit = lib.search('"Windows layout sentinel"')[0]
+                self.assertEqual(hit["locator"], {"page":1})
+                record = lib.get_document(hit["id"])
+                self.assertEqual(record["metadata"]["pdf_layout"]["status"], "error")
+                self.assertIn("not qualified",record["metadata"]["pdf_layout"]["reason"])
+                self.assertEqual(source.read_bytes(), original)
+
+
 @unittest.skipUnless(sys.platform.startswith("linux"), "Linux FD-relative admission")
 class StageTests(unittest.TestCase):
     def setUp(self):
