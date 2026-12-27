@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable
 
 from .extractors import MAX_INPUT_BYTES, SUPPORTED_EXTENSIONS
+from . import pdf_layout
 
 SCHEMA_VERSION = 1
 MAX_FILE_BYTES = MAX_INPUT_BYTES
@@ -396,6 +397,49 @@ class Library:
                                       ((doc_id, s["label"], s["text"], path.name, _json(s["locator"])) for s in sections))
         return doc_id, self._mirror(doc_id, canonical)
 
+    def _save_layout_only(self, doc_id: int, expected: str, alternate: dict) -> tuple[bool, bool]:
+        """CAS against the exact baseline record; never rewrite search rows."""
+        record = json.loads(expected)
+        record["metadata"]["pdf_layout"] = alternate
+        canonical = _json(record)
+        if len(canonical.encode("utf-8")) > MAX_RECORD_BYTES:
+            return False, True
+        with self.conn:
+            updated = self.conn.execute(
+                "UPDATE documents SET canonical_json=?,sidecar_dirty=1 WHERE id=? AND canonical_json=? AND stale_reason=''",
+                (canonical, doc_id, expected))
+        if not updated.rowcount:
+            # Another connection changed the record; never overwrite it.
+            return False, True
+        return True, self._mirror(doc_id, canonical)
+
+    def _mark_layout_baseline_stale(self, baseline: sqlite3.Row) -> None:
+        """Mark only the exact old content revision, not a newer independent scan."""
+        reason = "Source changed during optional layout extraction; rescan required"
+        # Serialize read/modify/write, and guard by the original baseline identity.
+        # A metadata-only refresh of the same old bytes may be stale too, but a
+        # newer changed-byte rescan must survive.
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            row = self.conn.execute(
+                "SELECT canonical_json FROM documents WHERE id=? AND sha256=? AND size_bytes=? AND mtime_ns=? AND stale_reason=''",
+                (baseline["id"], baseline["sha256"], baseline["size_bytes"], baseline["mtime_ns"])).fetchone()
+            if row is None:
+                self.conn.rollback()
+                return
+            record = json.loads(row[0])
+            record["stale"] = True
+            record["stale_reason"] = reason
+            canonical = _json(record)
+            self.conn.execute("UPDATE documents SET stale_reason=?,canonical_json=?,sidecar_dirty=1 WHERE id=?",
+                              (reason, canonical, baseline["id"]))
+            self.conn.execute("DELETE FROM sections_fts WHERE doc_id=?", (baseline["id"],))
+            self.conn.commit()
+        except BaseException:
+            self.conn.rollback()
+            raise
+        self._mirror(baseline["id"], canonical)
+
     def _mark_stale(self, row: sqlite3.Row, reason: str) -> None:
         if row["stale_reason"] == reason:
             return
@@ -482,9 +526,15 @@ class Library:
                 rejected(folder, str(e))
 
     def scan(self, paths: Iterable[Path], progress: Callable[[dict], None] | None = None,
-             cancel: Callable[[], bool] | None = None) -> dict:
+             cancel: Callable[[], bool] | None = None, *,
+             pdf_layout_jar: Path | None = None, refresh_pdf_layout: bool = False) -> dict:
+        if refresh_pdf_layout and pdf_layout_jar is None:
+            raise ValueError("Layout refresh requires an explicit verified PDF layout JAR")
+        if pdf_layout_jar is not None:
+            pdf_layout_jar = _absolute(pdf_layout_jar)
         result = {"indexed": 0, "skipped": 0, "errors": 0, "missing": 0, "cancelled": False,
-                  "scanned": 0, "total": None, "mirror_errors": 0, "details": []}
+                  "scanned": 0, "total": None, "mirror_errors": 0, "layout_updated": 0,
+                  "layout_errors": 0, "details": []}
         seen: set[str] = set()
         def emit(event: str, path: Path | None = None) -> None:
             if progress is not None:
@@ -518,22 +568,82 @@ class Library:
                     result["scanned"] += 1
                     st = None
                     sha = ""
+                    layout_baseline = None
                     try:
                         st = _safe_stat(path)
                         if not stat.S_ISREG(st.st_mode):
                             raise ValueError("Not an ordinary file")
                         sha = _digest(path, st, cancel)
                         old = self.conn.execute("SELECT id,path,sha256,size_bytes,mtime_ns,stale_reason,status FROM documents WHERE path_key=?", (key,)).fetchone()
-                        if (old and not old["stale_reason"] and old["sha256"] == sha and
-                            old["size_bytes"] == st.st_size and old["mtime_ns"] == st.st_mtime_ns and old["status"] not in {"error", "unsupported"}):
+                        unchanged = bool(old and not old["stale_reason"] and old["sha256"] == sha and
+                            old["size_bytes"] == st.st_size and old["mtime_ns"] == st.st_mtime_ns and old["status"] not in {"error", "unsupported"})
+                        layout_requested = pdf_layout_jar is not None and path.suffix.lower() == ".pdf"
+                        previous_layout = None
+                        expected_canonical = None
+                        if unchanged and layout_requested:
+                            row = self.conn.execute(
+                                "SELECT canonical_json FROM documents WHERE id=? AND sha256=? AND size_bytes=? AND mtime_ns=? AND stale_reason=''",
+                                (old["id"], sha, st.st_size, st.st_mtime_ns)).fetchone()
+                            if row is None:
+                                result["layout_errors"] += 1
+                                result["skipped"] += 1
+                                emit("skipped", path)
+                                continue
+                            expected_canonical = row[0]
+                            layout_baseline = old
+                            parsed = _clean_result(json.loads(expected_canonical), "pdf")
+                            previous_layout = parsed["metadata"].get("pdf_layout")
+                        if unchanged and (not layout_requested or (pdf_layout.current(previous_layout) and not refresh_pdf_layout)):
                             result["skipped"] += 1
                             emit("skipped", path)
                             continue
-                        parsed = _clean_result(_extract(path, self.workspace, cancel), path.suffix.lower().lstrip("."))
+                        if not unchanged:
+                            parsed = _clean_result(_extract(path, self.workspace, cancel), path.suffix.lower().lstrip("."))
+                        alternate = None
+                        successful_layout = False
+                        if layout_requested and parsed["status"] not in {"error", "unsupported"}:
+                            try:
+                                alternate = pdf_layout.extract_layout(path, pdf_layout_jar, self.workspace,
+                                    parsed["metadata"].get("page_count"), sha, lambda: _cancelled(cancel))
+                                if not pdf_layout.current(alternate):
+                                    raise pdf_layout.LayoutError("Invalid layout provider provenance")
+                                # Exclude the prior alternate when estimating the new record.
+                                without_layout = {**parsed, "metadata": {k: v for k, v in parsed["metadata"].items() if k != "pdf_layout"}}
+                                if len(_json(without_layout).encode("utf-8")) + len(_json(alternate).encode("utf-8")) > MAX_RECORD_BYTES - 4096:
+                                    raise pdf_layout.LayoutError("Layout metadata exceeds canonical record allowance")
+                                successful_layout = True
+                            except Cancelled:
+                                raise
+                            except (OSError, ValueError, TimeoutError, subprocess.SubprocessError, RecursionError, OverflowError) as e:
+                                failure = pdf_layout.provenance("error", reason=(
+                                    str(e)[:300] if isinstance(e, pdf_layout.LayoutError) else "Layout runtime unavailable or response invalid"))
+                                alternate = ({**previous_layout, "last_attempt": failure} if pdf_layout.current(previous_layout) else failure)
+                                result["layout_errors"] += 1
+                                if len(result["details"]) < 100:
+                                    result["details"].append({"path": str(path), "layout_error": failure["reason"]})
                         _cancelled(cancel)
                         if _signature(_safe_stat(path)) != _signature(st) or _digest(path, st, cancel) != sha:
                             raise ValueError("Source changed during extraction")
-                        doc_id, mirrored = self._save(path, st, sha, parsed)
+                        if expected_canonical is not None and alternate is not None:
+                            saved, mirrored = self._save_layout_only(old["id"], expected_canonical, alternate)
+                            if not saved:
+                                # Record too large or superseded concurrently. Preserve the
+                                # existing basic document/search rather than converting it to error.
+                                result["layout_errors"] += 1
+                                result["skipped"] += 1
+                                emit("skipped", path)
+                                continue
+                            doc_id = old["id"]
+                        else:
+                            if alternate is not None:
+                                parsed["metadata"]["pdf_layout"] = alternate
+                                if len(_json(parsed).encode("utf-8")) > MAX_RECORD_BYTES - 4096:
+                                    parsed["metadata"].pop("pdf_layout")
+                                    result["layout_errors"] += 1
+                                    successful_layout = False
+                            doc_id, mirrored = self._save(path, st, sha, parsed)
+                        if successful_layout:
+                            result["layout_updated"] += 1
                         result["mirror_errors"] += int(not mirrored)
                         if parsed["status"] in {"error", "unsupported"}:
                             result["errors"] += 1
@@ -544,7 +654,26 @@ class Library:
                         emit("error" if parsed["status"] in {"error", "unsupported"} else "indexed", path)
                     except Cancelled:
                         raise
-                    except (OSError, ValueError, TimeoutError, json.JSONDecodeError) as e:
+                    except (OSError, ValueError, TimeoutError, subprocess.SubprocessError, json.JSONDecodeError) as e:
+                        if layout_baseline is not None:
+                            # An unchanged-file optional job must never replace the
+                            # basic index with an error or invalidate an independent
+                            # newer revision. Only stale the exact original bytes
+                            # if source revalidation actually fails.
+                            try:
+                                stable_layout = (_signature(_safe_stat(path)) == _signature(st)
+                                                 and _digest(path, st, cancel) == sha)
+                            except (OSError, ValueError):
+                                stable_layout = False
+                            if not stable_layout:
+                                self._mark_layout_baseline_stale(layout_baseline)
+                            result["layout_errors"] += 1
+                            if len(result["details"]) < 100:
+                                result["details"].append({"path": str(path), "layout_error":
+                                    "Source changed during optional layout; rescan required" if not stable_layout
+                                    else "Optional layout could not be saved; basic index preserved"})
+                            emit("layout_error", path)
+                            continue
                         # Never retain searchable stale text when a changed document fails.
                         old = self.conn.execute("SELECT id,path,sha256,size_bytes,mtime_ns,stale_reason,status FROM documents WHERE path_key=?", (key,)).fetchone()
                         stable = False
@@ -692,7 +821,7 @@ class Library:
         canonical = self.conn.execute("SELECT canonical_json FROM documents WHERE id=?", (int(doc_id),)).fetchone()[0]
         return json.loads(canonical)
 
-    def export_json(self, doc_id: int, dest: Path, include_path: bool = False) -> Path:
+    def export_json(self, doc_id: int, dest: Path, include_path: bool = False, *, include_layout: bool = False) -> Path:
         record = self.get_document(doc_id)
         if record["stale"]:
             raise ValueError("Source changed or missing; rescan before exporting current content")
@@ -706,7 +835,8 @@ class Library:
             raise ValueError("Export parent is not a directory")
         if not include_path:
             record["source"].pop("path", None)
-            record["metadata"] = {}
+            layout = record["metadata"].get("pdf_layout") if include_layout else None
+            record["metadata"] = {"pdf_layout": layout} if isinstance(layout, dict) else {}
             record["metadata_omitted"] = True
         encoded = json.dumps(record, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
         # Exclusive creation protects originals and all existing files, regardless of suffix.

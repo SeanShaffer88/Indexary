@@ -15,10 +15,13 @@ def main(argv: list[str] | None = None) -> int:
     commands = parser.add_subparsers(dest="command")
     scan = commands.add_parser("scan", help="Index explicit files and folders")
     scan.add_argument("paths", nargs="+", type=Path)
+    scan.add_argument("--pdf-layout-jar", type=Path, help="Opt in to experimental pinned local PDF table/geometry provider (Linux qualification only)")
+    scan.add_argument("--refresh-pdf-layout", action="store_true", help="Retry layout even when bytes and previous layout are current; requires --pdf-layout-jar")
     search = commands.add_parser("search", help="Search literal words or quoted phrases")
     search.add_argument("query")
     search.add_argument("--format", dest="fmt")
     search.add_argument("--limit", type=int, default=100)
+    search.add_argument("--status", action="store_true", help="Include bounded search completeness diagnostics (JSON object)")
     commands.add_parser("list", help="List indexed documents and stale status")
     info = commands.add_parser("show", help="Show the canonical record")
     info.add_argument("id", type=int)
@@ -26,6 +29,7 @@ def main(argv: list[str] | None = None) -> int:
     export.add_argument("id", type=int)
     export.add_argument("destination", type=Path)
     export.add_argument("--include-path", action="store_true", help="Include private source path and metadata")
+    export.add_argument("--include-layout", action="store_true", help="Include experimental PDF geometry without private path or other metadata")
     remove = commands.add_parser("remove", help="Remove one index entry and its owned JSON mirror; never delete original")
     remove.add_argument("id", type=int)
     commands.add_parser("gui", help="Open the local desktop app")
@@ -43,22 +47,25 @@ def main(argv: list[str] | None = None) -> int:
             sys.stdout.reconfigure(encoding="utf-8")
         with Library(args.library) as library:
             if args.command == "scan":
-                result = library.scan(args.paths)
+                result = library.scan(args.paths, pdf_layout_jar=args.pdf_layout_jar, refresh_pdf_layout=args.refresh_pdf_layout)
             elif args.command == "search":
-                result = library.search(args.query, args.fmt, args.limit)
+                diagnosed = library.search_with_status(args.query, args.fmt, args.limit)
+                result = diagnosed if args.status else diagnosed["results"]
+                if not args.status and not diagnosed["complete"]:
+                    print("Indexary: search incomplete; results may omit matches. Use --status for diagnostics.", file=sys.stderr)
             elif args.command == "list":
                 result = library.list_documents()
             elif args.command == "show":
                 result = library.get_document(args.id)
             elif args.command == "export":
-                result = {"exported": str(library.export_json(args.id, args.destination, args.include_path))}
+                result = {"exported": str(library.export_json(args.id, args.destination, args.include_path, include_layout=args.include_layout))}
             elif args.command == "remove":
                 library.remove_document(args.id)
                 result = {"removed_index_entry": args.id}
             else:
                 raise ValueError("Unknown command")
         print(json.dumps(result, ensure_ascii=False, indent=2))
-        if args.command == "scan" and (result["errors"] or result["cancelled"] or result["mirror_errors"]):
+        if args.command == "scan" and (result["errors"] or result["cancelled"] or result["mirror_errors"] or result["layout_errors"]):
             return 1
         return 0
     except (OSError, ValueError, KeyError, sqlite3.Error) as e:
