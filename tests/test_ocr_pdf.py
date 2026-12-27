@@ -89,6 +89,22 @@ try {
             self.assertEqual(result.status, "ok", result.warning)
             actual = [line for line in result.text.splitlines() if line.strip()]
             self.assertEqual(actual, ["SCANNED DOCUMENT", "SYNTHETIC ARCHIVE 7362", "NO EMBEDDED TEXT LAYER"])
+            # Actual pure enrichment, starting from the real baseline extractor.
+            from indexary.extractors import extract_document
+            from indexary.ocr_pdf import enrich_pdf_ocr
+            baseline = extract_document(page)
+            self.assertEqual(baseline["status"], "needs_ocr")
+            self.assertEqual(baseline["metadata"]["pages_without_text"], [1])
+            enriched = enrich_pdf_ocr(baseline, page, digest, provider, workspace=root)
+            self.assertEqual(enriched["status"], "partial")
+            self.assertEqual(enriched["sections"][:len(baseline["sections"])], baseline["sections"])
+            self.assertEqual(enriched["sections"][-1]["locator"], {"page": 1, "source": "ocr"})
+            self.assertEqual([line for line in enriched["sections"][-1]["text"].splitlines() if line.strip()], actual)
+            self.assertEqual(enriched["metadata"]["ocr_completed_pages"], [1])
+            self.assertEqual(enriched["metadata"]["ocr_pages"][0]["source_sha256"], digest)
+            self.assertEqual(enriched["metadata"]["ocr_pages"][0]["model_sha256"], provider.capability().model_sha256)
+            self.assertEqual(enrich_pdf_ocr(enriched, page, digest, provider, workspace=root), enriched)
+            self.assertNotIn("ocr_pages", baseline["metadata"])
             self.assertEqual(page.read_bytes(), source)
             self.assertEqual(set(item.name for item in root.iterdir()), {"synthetic.jpg", "scanned.pdf"})
 
