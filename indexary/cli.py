@@ -7,7 +7,7 @@ import sqlite3
 import sys
 from pathlib import Path
 
-from .library import Library, default_workspace
+from .library import Library, default_workspace, ocr_revision
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="indexary", description="Offline structured document indexing; originals stay untouched.")
@@ -25,6 +25,11 @@ def main(argv: list[str] | None = None) -> int:
     commands.add_parser("list", help="List indexed documents and stale status")
     info = commands.add_parser("show", help="Show the canonical record")
     info.add_argument("id", type=int)
+    ocr = commands.add_parser("ocr", help="Explicitly OCR one indexed PDF's eligible pages (local Windows provider)")
+    ocr.add_argument("id", type=int)
+    ocr.add_argument("--tesseract", required=True, type=Path, help="Trusted local Tesseract executable")
+    ocr.add_argument("--tessdata", required=True, type=Path, help="Trusted local language data directory")
+    ocr.add_argument("--language", default="eng", help="Installed single OCR language (default eng)")
     export = commands.add_parser("export", help="Export JSON to a new file; source path and metadata omitted by default")
     export.add_argument("id", type=int)
     export.add_argument("destination", type=Path)
@@ -57,6 +62,15 @@ def main(argv: list[str] | None = None) -> int:
                 result = library.list_documents()
             elif args.command == "show":
                 result = library.get_document(args.id)
+            elif args.command == "ocr":
+                from .ocr import TesseractOCR
+                approved = library.get_document(args.id)
+                provider = TesseractOCR(args.tesseract, args.tessdata, args.language)
+                record = library.enrich_pdf_ocr(args.id, provider, expected_revision=ocr_revision(approved))
+                metadata = record["metadata"]
+                result = {"id": record["id"], "status": record["status"],
+                          "ocr_completed_pages": metadata.get("ocr_completed_pages", []),
+                          "ocr_pages": metadata.get("ocr_pages", [])}
             elif args.command == "export":
                 result = {"exported": str(library.export_json(args.id, args.destination, args.include_path, include_layout=args.include_layout))}
             elif args.command == "remove":
@@ -68,7 +82,10 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "scan" and (result["errors"] or result["cancelled"] or result["mirror_errors"] or result["layout_errors"]):
             return 1
         return 0
-    except (OSError, ValueError, KeyError, sqlite3.Error) as e:
+    except KeyboardInterrupt:
+        print("Indexary: interrupted.", file=sys.stderr)
+        return 130
+    except (OSError, ValueError, KeyError, sqlite3.Error, TimeoutError) as e:
         print(f"Indexary: {e}", file=sys.stderr)
         return 1
 

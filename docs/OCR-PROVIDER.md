@@ -42,3 +42,24 @@ Installed Windows package has Apache-2.0 notice in doc/LICENSE; its exact third-
 For explicit PDF OCR, the separate helper `indexary.ocr_pdf.enrich_pdf_ocr(extracted, path, expected_sha256, provider, workspace=..., cancel=..., progress=...)` returns an independent common extraction; it does not change the library or source. It is invoked only for the native metadata.pages_without_text list, excluding prior completed pages, failed/unvisited native pages and any page with existing nonempty content. Native sections remain prefix-identical; recognized text appends kind ocr_page and locator {page:N, source:"ocr"}. Metadata adds only ocr_pages (page, outcome, pinned engine/model hashes, language, version, renderer policy and version where available, source SHA, truncation) and ocr_completed_pages. Successful no-text outcomes count as completed, not recognized text. A pass processes at most eight new pages within a cumulative 90-second budget, capped render and recognition child durations of 20 seconds or remaining budget, whichever is shorter. Repeated successful passes skip completed pages. Existing extraction character and section bounds are enforced, with explicit truncation provenance. Baseline warnings remain unchanged prefix; add a concise progress summary where space permits. Best-effort OCR text remains partial, not a guarantee of every visual character. Only the actual library can publish this result after revalidating original source SHA and its exact prior record with a CAS update. If any attempted page fails, cancellation occurs, capability changes, or timeout occurs, raise OCRPassError (with OCRPassCancelled/OCRPassTimeout as appropriate) and discard the whole pass. A successful capped pass can commit completed pages; another explicit pass may process remaining ones. This is a process budget and boundary checks, not a hard operating-system deadline for a local filesystem stall.
 
 Synthetic test_ocr_pdf_enrichment.py covers all-or-nothing failure after prior page success, timeout/cancel/change discard, eight-page batches and exact append-only cumulative state, no-text outcomes, existing-text preservation and section/total character limits. Actual test_ocr_pdf.py uses the real baseline extractor on an image-only PDF, shared PDFium preview and real Tesseract, then pure enrichment with exact native locators/provenance and repeat no-op. Index/FTS/CAS and packaged UI remain separate integration gates.
+
+
+## Explicit indexed-PDF OCR
+
+The desktop action uses a separately approved exact canonical revision, or the CLI can
+invoke one pass for an index ID (never a scan option):
+
+    python -m indexary --library E:\MyIndex ocr 42 --tesseract "C:\Program Files\Tesseract-OCR\tesseract.exe" --tessdata "C:\Program Files\Tesseract-OCR\tessdata" --language eng
+
+Use the same trusted paths you explicitly selected in the GUI. CLI output is a JSON
+status/provenance summary, not OCR text or the executable/model paths. View the
+record with show or search its text afterward. The CLI does not discover or install
+OCR dependencies. Repeating the command skips completed eligible pages. Successful
+no-text outcomes are recorded but never represented as proof that a page is blank.
+The baseline native extraction remains, and changed-source reading must be rescanned.
+
+The actual Windows synthetic raster PDF fixture also passed the complete Library
+scan, explicit OCR transaction, FTS search for the recovered phrase with page 1
+OCR locator, no-op repeat and reopen; exact PDF bytes and provider digests were
+verified and no raster cache remained. This is synthetic native-source qualification,
+not general OCR accuracy or packaged GUI acceptance.
