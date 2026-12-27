@@ -8,7 +8,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from indexary.library import Library, Cancelled
+from indexary.library import Library, Cancelled, ocr_revision
 
 
 class OcrLibraryTests(unittest.TestCase):
@@ -155,6 +155,32 @@ class OcrLibraryTests(unittest.TestCase):
         self.assertFalse(self.library.search("native"))
         self.assertFalse(self.library.search("recovered"))
         self.assertTrue(self.library.search("new revision"))
+
+    def test_reviewed_revision_guard_refuses_changed_record_before_provider(self):
+        # GUI selects/approves exactly the canonical revision it displays.
+        approved = ocr_revision(self.library.get_document(self.doc_id))
+        with Library(self.library.workspace, reconcile=False) as other:
+            metadata = copy.deepcopy(self.baseline)
+            metadata["metadata"]["pages_without_text"] = [3]
+            metadata["sections"].append({"kind":"page","label":"Page 2","locator":{"page":2},"text":"new indexed text"})
+            other._save(self.source, self.source.stat(), self.sha, metadata)
+        current = self.library.get_document(self.doc_id)
+        self.assertNotEqual(ocr_revision(current), approved)
+        with patch("indexary.ocr_pdf.enrich_pdf_ocr") as helper:
+            with self.assertRaisesRegex(ValueError, "changed since OCR approval"):
+                self.library.enrich_pdf_ocr(self.doc_id, self.provider, expected_revision=approved)
+        helper.assert_not_called()
+        self.assertEqual(self.library.get_document(self.doc_id), current)
+        self.assertEqual(self.mirror(), current)
+        self.assertEqual(self.library.search("new indexed text")[0]["locator"]["page"], 2)
+        self.assertFalse(self.library.search("recovered"))
+
+    def test_exact_reviewed_revision_allows_approved_ocr(self):
+        approved = ocr_revision(self.before)
+        with patch("indexary.ocr_pdf.enrich_pdf_ocr", side_effect=self.addition):
+            record = self.library.enrich_pdf_ocr(self.doc_id, self.provider, expected_revision=approved)
+        self.assertEqual(record["metadata"]["ocr_completed_pages"], [2,3])
+        self.assertNotEqual(ocr_revision(record), approved)
 
     def test_changed_source_with_restored_metadata_refuses_ocr(self):
         old_stat = self.source.stat()

@@ -108,6 +108,43 @@ try {
             self.assertEqual(page.read_bytes(), source)
             self.assertEqual(set(item.name for item in root.iterdir()), {"synthetic.jpg", "scanned.pdf"})
 
+            # Product transaction path: real source extractor, actual renderer
+            # and local Tesseract, canonical JSON, FTS, and repeat opt-in.
+            from indexary.library import Library
+            library_path = root / "index"
+            with Library(library_path) as library:
+                self.assertEqual(library.scan([page])["indexed"], 1)
+                doc_id = library.list_documents()[0]["id"]
+                before = library.get_document(doc_id)
+                self.assertEqual(before["status"], "needs_ocr")
+                self.assertFalse(library.search('"SYNTHETIC ARCHIVE"'))
+                record = library.enrich_pdf_ocr(doc_id, provider)
+                self.assertEqual(record["source"]["sha256"], digest)
+                self.assertEqual(record["sections"][:len(before["sections"])], before["sections"])
+                self.assertEqual(record["metadata"]["ocr_completed_pages"], [1])
+                self.assertEqual(record["metadata"]["ocr_pages"][0]["source_sha256"], digest)
+                self.assertEqual(record["metadata"]["ocr_pages"][0]["executable_sha256"], provider.capability().executable_sha256)
+                self.assertEqual(record["metadata"]["ocr_pages"][0]["model_sha256"], provider.capability().model_sha256)
+                self.assertEqual(record["metadata"]["ocr_pages"][0]["status"], "ok")
+                hit = library.search('"SYNTHETIC ARCHIVE"')[0]
+                self.assertEqual(hit["id"], doc_id)
+                self.assertEqual(hit["locator"], {"page":1,"source":"ocr"})
+                self.assertIn("7362", hit["text"])
+                self.assertEqual(library.enrich_pdf_ocr(doc_id, provider), record)
+                self.assertEqual(library.scan([page])["skipped"], 1)
+                self.assertEqual(library.get_document(doc_id), record)
+                self.assertEqual(library.search('"SYNTHETIC ARCHIVE"')[0], hit)
+            with Library(library_path) as reopened:
+                self.assertEqual(reopened.get_document(doc_id), record)
+                self.assertEqual(reopened.search('"SYNTHETIC ARCHIVE"')[0], hit)
+            self.assertEqual(page.read_bytes(), source)
+            self.assertEqual(hashlib.sha256(page.read_bytes()).hexdigest(), digest)
+            self.assertEqual(set(item.name for item in root.iterdir()), {"synthetic.jpg", "scanned.pdf", "index"})
+            allowed_files = {"indexary.sqlite3", "indexary.sqlite3-shm", "indexary.sqlite3-wal",
+                             f"document-{doc_id}.json"}
+            self.assertTrue(all(p.name in allowed_files for p in library_path.rglob("*") if p.is_file()))
+
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -103,6 +103,11 @@ def _json(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
 
 
+def ocr_revision(record: dict) -> str:
+    """Opaque exact canonical revision token for an explicitly reviewed OCR action."""
+    return hashlib.sha256(_json(record).encode("utf-8")).hexdigest()
+
+
 def _cancelled(cancel: Callable[[], bool] | None) -> None:
     if cancel is not None and cancel():
         raise Cancelled
@@ -882,7 +887,8 @@ class Library:
                     or not section["text"].strip() or len(section["text"].encode("utf-8")) > 256*1024):
                 raise ValueError("Invalid OCR text section")
 
-    def enrich_pdf_ocr(self, doc_id: int, provider, *, cancel: Callable[[], bool] | None = None) -> dict:
+    def enrich_pdf_ocr(self, doc_id: int, provider, *, cancel: Callable[[], bool] | None = None,
+                       expected_revision: str | None = None) -> dict:
         """Explicit, bounded OCR addition for one unchanged indexed PDF.
 
         OCR never replaces existing native text or other provider metadata.
@@ -895,6 +901,8 @@ class Library:
             "FROM documents WHERE id=?", (int(doc_id),)).fetchone()
         if row is None:
             raise KeyError(f"Document {doc_id} not found")
+        if expected_revision is not None and expected_revision != hashlib.sha256(row["canonical_json"].encode("utf-8")).hexdigest():
+            raise ValueError("Document index changed since OCR approval; review the current record and retry")
         if row["format"] != "pdf" or row["status"] not in {"ok", "partial", "needs_ocr"}:
             raise ValueError("OCR requires a successfully indexed PDF")
         if row["stale_reason"]:
