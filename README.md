@@ -68,6 +68,11 @@ rectangles with original canvas coordinates and source provenance, without
 changing indexed native text or OCR. Export maps explicitly with
 --include-geometry; see [PDF page maps](docs/PDF-PAGE-GEOMETRY.md).
 These rectangles are not reconstructed reading order or inferred table cells.
+A complete saved map can also be inspected on its exact original page:
+open **View PDF page N**, enable **Show mapped regions**, select or
+literal-filter visible text rectangles and inspect their text. The
+overlay checks the same rendered snapshot's PDFium crop/rotation
+corner mapping; it never creates new maps or changes search data.
  Experimental PDF geometry metadata is available only through the
 explicit qualified Linux-only layout route; Windows intentionally refuses it
 and keeps the native text index. See [PDF layout limits](docs/PDF-LAYOUT-EXPERIMENT.md).

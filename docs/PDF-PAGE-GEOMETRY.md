@@ -45,6 +45,34 @@ may repeat or contain nearby material. Rectangles can overlap or extend outside
 the crop box; the bounding boxes are not normalized or clipped to an image.
 An image-only no_text result does not prove an empty page.
 
+## Contextual PDF preview
+
+After mapping a complete page, choose **View mapped page** directly from the region-list dialog.
+Alternatively, close that dialog and choose **View PDF page N**.
+The ordinary preview stays static until you enable **Show mapped regions**; the explicit mapped-page action enables it once the page is verified. When a complete saved map matches the rendered page, the option
+opens a collapsible region list alongside the image. Find literal text
+(case-insensitive, not the library's FTS search language), select a rectangle
+from the list with the keyboard, or click its outline. Selected region text
+appears in a separate read-only box. Initial find text comes from the main
+search field; use Clear to see every visible rectangle.
+
+The overlay is verified against a bounded mapping returned by the exact same
+PDFium render operation: source SHA, physical page, pinned provider versions,
+crop bounds, rotation, bitmap dimensions, and all four actual
+FPDF_PageToDevice corner positions must match. Rectangles are clipped to the
+visible crop; wholly outside regions are not selectable. Overlapping
+rectangles may repeat words. Clicking an overlap selects the smallest
+visible rectangle (then provider index); the keyboard list exposes every
+matching visible rectangle. No per-character match highlighting or inferred
+reading order, paragraphs, table cells, or reconstructed structure is claimed.
+
+An unmapped page, partial/no-text map, unknown transform, different provider,
+or stale source cannot show a false overlay. Navigation and zoom regenerate
+the verified page image, discard prior overlays, and re-check map provenance;
+ordinary preview remains available when a rendered page has no qualified map.
+Nothing creates maps automatically, launches OCR, follows links, changes the
+source, changes FTS, or persists raster/overlay state.
+
 ## Limits and safety
 
 - Explicit mapping only, one current page at a time on Windows, at most

@@ -751,7 +751,7 @@ class IndexaryWindow:
             self.visual_dialog.close()
             self.visual_dialog = None
 
-    def _open_page_preview(self) -> None:
+    def _open_page_preview(self, show_regions: bool = False) -> None:
         page = self._selected_page()
         if page is None or self.current_doc is None or self.ocr_busy or self.geometry_busy or self.closing:
             return
@@ -762,7 +762,9 @@ class IndexaryWindow:
         palette = PALETTES.get(self.theme_var.get(), PALETTES["Light"])
         self.visual_dialog = PagePreviewDialog(self.root, self.workspace, Path(source["path"]), source["sha256"], page,
             count if type(count) is int and count > 0 else None, lambda: setattr(self, "visual_dialog", None),
-            palette["field"], str(source.get("name", "PDF")))
+            palette["field"], str(source.get("name", "PDF")),
+            mapped_pages=metadata.get(MAP_KEY) if isinstance(metadata, Mapping) else None,
+            search_query=self.search_var.get(), foreground=palette["text"], show_regions=show_regions, font=self.body_font)
 
     def _document_path(self) -> str:
         if self.current_doc:
@@ -1030,7 +1032,15 @@ class IndexaryWindow:
                 if result is not None:
                     from .geometry_dialog import show_page_geometry
                     palette = PALETTES.get(self.theme_var.get(), PALETTES["Light"])
-                    dialog = show_page_geometry(self.root, result, palette, self.body_font)
+                    def open_mapped():
+                        # The map operation was bound to the exact selected
+                        # document/page. Never transfer it to another selection.
+                        if (not self.closing and self.selected is not None and self.selected.get("id")==doc_id
+                                and self._selected_page()==page and self.current_doc is not None
+                                and not self.current_doc.get("stale")
+                                and ocr_revision(self.current_doc)==ocr_revision(record)):
+                            self._open_page_preview(show_regions=True)
+                    dialog = show_page_geometry(self.root, result, palette, self.body_font,on_preview=open_mapped)
                     self.geometry_dialog = dialog
                     def closed(event):
                         if event.widget is dialog and self.geometry_dialog is dialog:

@@ -3,7 +3,7 @@ import tkinter as tk
 from tkinter import ttk
 
 
-def show_page_geometry(parent, result, palette, font):
+def show_page_geometry(parent, result, palette, font, on_preview=None):
     window = tk.Toplevel(parent)
     window.title(f"PDF page {result['page']} — native text regions")
     window.transient(parent)
@@ -38,7 +38,16 @@ def show_page_geometry(parent, result, palette, font):
     if not result["regions"]:
         body.insert("end", "No native text rectangles returned. An image may still contain text; use explicit OCR if appropriate.")
     body.configure(state="disabled")
-    ttk.Button(window, text="Close", command=window.destroy).grid(row=2, column=0, sticky="e", padx=12, pady=(0,12))
+    actions = ttk.Frame(window,padding=(12,0,12,12))
+    actions.grid(row=2,column=0,sticky="ew")
+    if on_preview is not None and result["status"]=="ok":
+        def view_mapped():
+            # Destroy first to release the modal grab. Caller rechecks the
+            # current selected page before opening the verified image.
+            window.destroy()
+            on_preview()
+        ttk.Button(actions,text="View mapped page",command=view_mapped).pack(side="left")
+    ttk.Button(actions,text="Close",command=window.destroy).pack(side="right")
     window.bind("<Escape>", lambda _: window.destroy())
     window.bind("<Configure>", lambda event: note.configure(wraplength=max(400,event.width-32)) if event.widget is window else None)
     window.wait_visibility()
