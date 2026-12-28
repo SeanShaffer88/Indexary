@@ -16,13 +16,19 @@ from .gui_smoke import wait_for
 from .ocr_ui_logic import eligible_ocr_pages
 
 
-def _image_only_pdf(jpeg: bytes) -> bytes:
+def _image_only_pdf(jpeg: bytes, *, mixed: bool = False) -> bytes:
     # Same simple PDF raster structure as the independent OCR integration fixture.
     content = b'q 700 0 0 410 0 0 cm /Im0 Do Q'
+    resources = b'/XObject << /Im0 4 0 R >>'
+    if mixed:
+        content += b' BT /F1 8 Tf 8 400 Td (Typed header) Tj ET'
+        resources += b' /Font << /F1 6 0 R >>'
     objects = [b'<< /Type /Catalog /Pages 2 0 R >>', b'<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
-        b'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 700 410] /Resources << /XObject << /Im0 4 0 R >> >> /Contents 5 0 R >>',
+        b'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 700 410] /Resources << '+resources+b' >> /Contents 5 0 R >>',
         b'<< /Type /XObject /Subtype /Image /Width 1400 /Height 820 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length '+str(len(jpeg)).encode()+b' >>\nstream\n'+jpeg+b'\nendstream',
         b'<< /Length '+str(len(content)).encode()+b' >>\nstream\n'+content+b'\nendstream']
+    if mixed:
+        objects.append(b'<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>')
     pdf=bytearray(b'%PDF-1.4\n%\xe2\xe3\xcf\xd3\n');offsets=[0]
     for i,obj in enumerate(objects,1):
         offsets.append(len(pdf));pdf.extend(f'{i} 0 obj\n'.encode()+obj+b'\nendobj\n')
@@ -31,7 +37,7 @@ def _image_only_pdf(jpeg: bytes) -> bytes:
     pdf.extend(f'trailer\n<< /Size {len(offsets)} /Root 1 0 R >>\nstartxref\n{start}\n%%EOF\n'.encode());return bytes(pdf)
 
 
-def write_fixture(pdf: Path) -> None:
+def write_fixture(pdf: Path, *, mixed: bool = False) -> None:
     """Paint invented text into an offscreen bitmap, never capture desktop pixels."""
     jpeg=pdf.with_suffix('.jpg')
     powershell=Path(os.environ['SystemRoot'])/'System32/WindowsPowerShell/v1.0/powershell.exe'
@@ -52,7 +58,7 @@ try {
     subprocess.run([str(powershell),'-NoProfile','-NonInteractive','-Command',script],
         env=dict(os.environ,INDEXARY_GUI_OCR_JPEG=str(jpeg)),check=True,timeout=20,capture_output=True,
         creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
-    pdf.write_bytes(_image_only_pdf(jpeg.read_bytes()));jpeg.unlink()
+    pdf.write_bytes(_image_only_pdf(jpeg.read_bytes(), mixed=mixed));jpeg.unlink()
 
 
 def run(scratch: Path | None = None) -> int:
@@ -118,6 +124,60 @@ def run(scratch: Path | None = None) -> int:
             assert set(p.name for p in base.iterdir())=={pdf.name,'library'}
             assert not any(p.is_file() and p.suffix.lower() in {'.png','.jpg','.jpeg','.ppm','.bmp','.tif','.tiff'} for p in base.rglob('*'))
             print('PASS real GUI explicit OCR, cancelled pass, search, provenance, exact locator, and original-preservation',flush=True)
+            # Distinct mixed raster+native source, through actual GUI controls;
+            # the original scan remains searchable, so assert identity/locator.
+            mixed=base/'synthetic mixed document.pdf';write_fixture(mixed,mixed=True)
+            mixed_original=mixed.read_bytes();mixed_digest=hashlib.sha256(mixed_original).hexdigest()
+            app.search_var.set('')
+            wait_for(root,lambda:app.result_var.get().startswith('Library'),'return to library for mixed-page fixture',errors)
+            app._start_scan([mixed])
+            wait_for(root,lambda:not app.scan_busy and len(app.rows)==2,'index second mixed PDF',errors)
+            app.search_var.set('Typed header')
+            wait_for(root,lambda:app.result_var.get().startswith('Search') and app.current_doc is not None and
+                     app.current_doc.get('source',{}).get('sha256')==mixed_digest and 'Typed header' in app.preview.get('1.0','end'),
+                     'mixed page native header is searchable',errors)
+            native=app.current_doc
+            assert native['status']=='ok' and not native['metadata'].get('pages_without_text')
+            assert str(app.ocr_button.cget('state'))=='disabled'
+            assert str(app.supplemental_button.cget('state'))=='normal'
+            assert 'page 1' in app.supplemental_button.cget('text')
+            app.search_var.set('SYNTHETIC ARCHIVE 7362')
+            wait_for(root,lambda:app.result_var.get().startswith('Search') and len(app.rows)==1 and
+                     app.selected is not None and app.selected.get('locator')=={'page':1,'source':'ocr'},
+                     'mixed raster unavailable before explicit supplemental OCR',errors)
+            app.search_var.set('Typed header')
+            wait_for(root,lambda:app.current_doc is not None and app.current_doc.get('source',{}).get('sha256')==mixed_digest and
+                     str(app.supplemental_button.cget('state'))=='normal','return to actual selected mixed page',errors)
+            with patch('indexary.gui.choose_ocr_provider',return_value=None) as chooser:
+                app.supplemental_button.invoke()
+                chooser.assert_called_once_with(root,mixed.name,1,supplemental_page=1)
+                assert not app.ocr_busy
+            with patch('indexary.gui.choose_ocr_provider',return_value=config) as chooser:
+                app.supplemental_button.invoke()
+                assert app.ocr_busy and app.action_busy
+                chooser.assert_called_once_with(root,mixed.name,1,supplemental_page=1)
+                wait_for(root,lambda:not app.ocr_busy and app.current_doc is not None and
+                    app.current_doc['metadata'].get('ocr_supplemental_completed_pages')==[1],
+                    'selected mixed-page supplemental recognition committed',errors,limit=110)
+            record=app.current_doc
+            assert str(app.supplemental_button.cget('state'))=='disabled'
+            assert record['status']==native['status'] and record['sections'][:len(native['sections'])]==native['sections']
+            receipt=record['metadata']['ocr_supplemental_pages'][0]
+            assert receipt['page']==1 and receipt['scope']=='whole-page-supplemental' and receipt['source_sha256']==mixed_digest
+            assert receipt['status']=='ok' and receipt['model_sha256']==observed['model_sha256']
+            app.search_var.set('SYNTHETIC ARCHIVE 7362')
+            wait_for(root,lambda:app.result_var.get().startswith('Search') and len(app.rows)==2,
+                     'both image-only and mixed OCR passages searchable',errors)
+            supplemental_iid=next(i for i,row in app.rows.items() if row.get('locator')=={'page':1,'source':'ocr_supplemental'})
+            app.tree.selection_set(supplemental_iid);app._selection_changed()
+            wait_for(root,lambda:app.current_doc is not None and app.current_doc['source']['sha256']==mixed_digest and
+                     app.selected.get('locator')=={'page':1,'source':'ocr_supplemental'} and '7362' in app.preview.get('1.0','end'),
+                     'supplemental passage and exact page/source selected',errors)
+            assert 'Supplemental whole-page OCR' in app.extracted_label.cget('text')
+            assert mixed.read_bytes()==mixed_original and pdf.read_bytes()==original
+            assert set(p.name for p in base.iterdir())=={pdf.name,mixed.name,'library'}
+            assert not any(p.is_file() and p.suffix.lower() in {'.png','.jpg','.jpeg','.ppm','.bmp','.tif','.tiff'} for p in base.rglob('*'))
+            print('PASS real selected mixed-page supplemental OCR, independent source/locator, native preservation, repeat disabled',flush=True)
         finally:
             if app.ocr_busy:
                 app._cancel_scan()
