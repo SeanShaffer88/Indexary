@@ -190,6 +190,43 @@ class OcrLibraryTests(unittest.TestCase):
             component.assert_not_called();digest.assert_not_called();helper.assert_not_called()
         self.assertFalse(self.library.search("native"))
 
+    @unittest.skipUnless(os.name == "nt", "Windows drive alias admission")
+    def test_fixed_alias_stale_lookup_refuses_before_source_stat(self):
+        import ctypes
+        from unittest.mock import Mock
+        from indexary.library import _safe_stat
+        def alias(drive, buffer, length):
+            buffer.value = r"\??\C:\synthetic-aliased-root"
+            return len(buffer.value) + 1
+        with patch.object(ctypes.windll.kernel32,"GetDriveTypeW",Mock(return_value=3)), patch.object(
+                ctypes.windll.kernel32,"QueryDosDeviceW",side_effect=alias), patch(
+                "indexary.library._safe_stat",wraps=_safe_stat) as safe, patch(
+                "indexary.library._digest") as digest, patch("indexary.ocr_pdf.enrich_pdf_ocr") as helper:
+            record=self.library.get_document(self.doc_id)
+            self.assertTrue(record["stale"])
+            self.assertNotIn(self.source,[call.args[0] for call in safe.call_args_list])
+            digest.assert_not_called();helper.assert_not_called()
+        self.assertTrue(self.mirror()["stale"])
+        self.assertFalse(self.library.search("native"))
+
+    @unittest.skipUnless(os.name == "nt", "Windows drive alias admission")
+    def test_fixed_alias_scan_rejected_without_source_walk(self):
+        import ctypes
+        from unittest.mock import Mock
+        from indexary.library import _safe_stat
+        def alias(drive, buffer, length):
+            buffer.value = r"\??\C:\synthetic-aliased-root"
+            return len(buffer.value) + 1
+        with patch.object(ctypes.windll.kernel32,"GetDriveTypeW",Mock(return_value=3)), patch.object(
+                ctypes.windll.kernel32,"QueryDosDeviceW",side_effect=alias), patch(
+                "indexary.library._safe_stat",wraps=_safe_stat) as safe, patch(
+                "indexary.library._digest") as digest, patch.object(self.library,"_walk") as walk:
+            result=self.library.scan([self.source])
+            self.assertEqual(result["errors"],1)
+            walk.assert_not_called();digest.assert_not_called()
+            self.assertNotIn(self.source,[call.args[0] for call in safe.call_args_list])
+        self.assertEqual(self.source.read_bytes(),self.original_bytes)
+
     def test_provider_failure_and_invalid_replacement_preserve_index(self):
         for error in (ValueError("provider unavailable"), TimeoutError("provider timeout")):
             with patch("indexary.ocr_pdf.enrich_pdf_ocr", side_effect=error):

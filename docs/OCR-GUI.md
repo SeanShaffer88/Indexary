@@ -23,8 +23,10 @@ actual indexed document ID and 1-based page number):
 Omitting `--page` still uses the original empty-page-only pass. Supplemental OCR
 runs at most one page per request with the same time, size, cancellation and
 source-hash boundaries. The stored path is re-admitted as a local drive before
-source stat/digest, and a remapped network drive is refused; these are best-effort
-checks, not a race-proof filesystem security boundary. The result is searchable under its real PDF page with
+source stat/digest. Windows admits ordinary fixed/removable local disk-volume
+letters only; network mappings, DOS aliases, redirectors, and unresolved drive
+identities fail closed. The same restriction applies to new library scans.
+These are best-effort checks, not a race-proof filesystem security boundary. The result is searchable under its real PDF page with
 locator source `ocr_supplemental`; local JSON records retain a separate
 `ocr_supplemental_pages` receipt with renderer, engine/model hashes and scope.
 This is not OCR layout reconstruction or an accuracy guarantee.

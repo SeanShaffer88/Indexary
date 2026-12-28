@@ -22,7 +22,9 @@ python -m indexary --help
 python -m indexary.gui --help
 ```
 
-Select only the folders or files you intend to index. The library and JSON
+Select only the folders or files you intend to index. Windows admits ordinary
+fixed/removable disk-volume paths; network mappings, DOS aliases and other
+unverified drive identities are refused. The library and JSON
 records contain document text; protect them like the original working files.
 The developer test suite uses synthetic documents, not private user data.
 

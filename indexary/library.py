@@ -46,16 +46,12 @@ def default_workspace() -> Path:
 def _absolute(value: os.PathLike | str) -> Path:
     path = Path(os.path.abspath(os.path.expanduser(os.fspath(value))))
     if os.name == "nt":
-        if path.drive.startswith("\\\\"):
-            raise ValueError("Network and device paths are not supported")
-        # Avoid traversing a mapped network drive in an offline application.
-        import ctypes
-        from ctypes import wintypes
-        drive_type = ctypes.windll.kernel32.GetDriveTypeW
-        drive_type.argtypes = [wintypes.LPCWSTR]
-        drive_type.restype = wintypes.UINT
-        if drive_type(str(path.anchor)) == 4:  # DRIVE_REMOTE
-            raise ValueError("Mapped network drives are not supported")
+        # Re-admit source paths, including previously indexed drive letters,
+        # without probing path components. DRIVE_FIXED alone is insufficient:
+        # DOS aliases and redirectors can report that category too.
+        from .ocr import _ordinary_local_path, _drive_is_local
+        if not _ordinary_local_path(path) or not _drive_is_local(path.anchor):
+            raise ValueError("Only ordinary local disk-volume paths are supported; network drives and DOS aliases are refused")
     return path
 
 
