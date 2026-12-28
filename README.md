@@ -62,7 +62,13 @@ Recognition errors are possible. OCR needs an explicitly selected installed
 engine/model; nothing downloads or installs them. See [OCR setup](docs/OCR-GUI.md).
 
 Use the optional project-local preview dependency, pinned pypdfium2 5.16.1, for
-PDF rendering. Experimental PDF geometry metadata is available only through the
+PDF rendering and explicit selected-page native text maps on Windows.
+**Map PDF page N text** (CLI: map-page ID --page N) records provider text
+rectangles with original canvas coordinates and source provenance, without
+changing indexed native text or OCR. Export maps explicitly with
+--include-geometry; see [PDF page maps](docs/PDF-PAGE-GEOMETRY.md).
+These rectangles are not reconstructed reading order or inferred table cells.
+ Experimental PDF geometry metadata is available only through the
 explicit qualified Linux-only layout route; Windows intentionally refuses it
 and keeps the native text index. See [PDF layout limits](docs/PDF-LAYOUT-EXPERIMENT.md).
 Office rendering, region-only OCR, nested archive extraction and page-accurate

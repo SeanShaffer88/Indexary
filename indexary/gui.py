@@ -20,6 +20,7 @@ from typing import Any, Callable, Mapping
 from .visual_preview import preview_page, search_summary
 from .preview_dialog import PagePreviewDialog
 from .ocr_dialog import choose_ocr_provider
+from .pdf_geometry import MAP_KEY, geometry_page_available
 from .ocr_ui_logic import (OCR_PASS_PAGES, eligible_ocr_pages, ocr_page_counts, ocr_pass_summary, ocr_text_section,
                            eligible_supplemental_page, supplemental_pass_summary, SUPPLEMENTAL_SOURCE)
 
@@ -96,6 +97,10 @@ class IndexaryWindow:
         self.scan_cancel = threading.Event()
         self.scan_busy = False
         self.ocr_busy = False
+        self.geometry_busy = False
+        self.geometry_cancel = threading.Event()
+        self.geometry_target = None
+        self.geometry_dialog = None
         self.ocr_cancel = threading.Event()
         self.ocr_pending_pages: tuple[int, ...] = ()
         self.ocr_supplemental_page: int | None = None
@@ -128,6 +133,7 @@ class IndexaryWindow:
         self.detail_var = tk.StringVar(value="")
         self.section_var = tk.StringVar(value="")
         self.include_path_var = tk.BooleanVar(value=False)
+        self.include_geometry_var = tk.BooleanVar(value=False)
         self.root.title("Indexary — Offline document library")
         self.root.geometry("1220x760")
         self.root.minsize(830, 540)
@@ -251,7 +257,7 @@ class IndexaryWindow:
         self.inspector_canvas.configure(yscrollcommand=outer_scroll.set)
         self.inspector_content = ttk.Frame(self.inspector_canvas, style="Panel.TFrame", padding=(0, 0, 3, 0))
         self.inspector_content.columnconfigure(0, weight=1)
-        self.inspector_content.rowconfigure(10, weight=1)
+        self.inspector_content.rowconfigure(11, weight=1)
         self.inspector_window = self.inspector_canvas.create_window(0, 0, window=self.inspector_content, anchor="nw")
         self.inspector_canvas.bind("<Configure>", self._queue_inspector_layout)
         self.inspector_content.bind("<Configure>", self._queue_inspector_layout)
@@ -277,10 +283,12 @@ class IndexaryWindow:
         self.supplemental_button = ttk.Button(self.inspector_content, text="OCR selected page...",
                                               command=self._choose_supplemental_ocr, state="disabled")
         self.supplemental_button.grid(row=8, column=0, sticky="ew", pady=(0, 6))
+        self.geometry_button = ttk.Button(self.inspector_content, text="Map PDF page text...", command=self._start_geometry, state="disabled")
+        self.geometry_button.grid(row=9, column=0, sticky="ew", pady=(0, 6))
         self.extracted_label = ttk.Label(self.inspector_content, text="Extracted text (not original layout)", style="PanelMuted.TLabel", wraplength=250)
-        self.extracted_label.grid(row=9, column=0, sticky="ew", pady=(0, 4))
+        self.extracted_label.grid(row=10, column=0, sticky="ew", pady=(0, 4))
         text_frame = ttk.Frame(self.inspector_content, style="Panel.TFrame")
-        text_frame.grid(row=10, column=0, sticky="nsew")
+        text_frame.grid(row=11, column=0, sticky="nsew")
         text_frame.columnconfigure(0, weight=1)
         text_frame.rowconfigure(0, weight=1)
         self.preview = tk.Text(text_frame, font=self.body_font, wrap="word", width=32, height=6,
@@ -303,7 +311,10 @@ class IndexaryWindow:
         self.remove_button.grid(row=1, column=1, sticky="ew", pady=(6, 0), padx=(3, 0))
         self.include_path = ttk.Checkbutton(a, text="Include source path + metadata", variable=self.include_path_var, state="disabled", style="Panel.TCheckbutton")
         self.include_path.grid(row=2, column=0, columnspan=2, sticky="w", pady=(6, 0))
-        for widget in (self.inspector_path, self.section_box, self.page_button, self.ocr_button, self.supplemental_button, self.preview):
+        self.include_geometry = ttk.Checkbutton(a, text="Include mapped page regions", variable=self.include_geometry_var,
+                                               state="disabled", style="Panel.TCheckbutton")
+        self.include_geometry.grid(row=3, column=0, columnspan=2, sticky="w", pady=(2, 0))
+        for widget in (self.inspector_path, self.section_box, self.page_button, self.ocr_button, self.supplemental_button, self.geometry_button, self.preview):
             widget.bind("<FocusIn>", self._scroll_inspector_focus, add="+")
         self.panes.add(self.sidebar, weight=0)
         self.panes.add(self.center, weight=3)
@@ -603,7 +614,13 @@ class IndexaryWindow:
         self.preview.configure(state="disabled")
         self.preview.yview_moveto(0.0)
 
+    def _close_geometry_dialog(self) -> None:
+        if self.geometry_dialog is not None:
+            self.geometry_dialog.destroy()
+            self.geometry_dialog = None
+
     def _reset_details(self, title: str = "No selection") -> None:
+        self._close_geometry_dialog()
         self._close_page_preview()
         self.detail_generation += 1
         self.selected = None
@@ -628,9 +645,11 @@ class IndexaryWindow:
             return
         if self.selected is row:
             return
+        self._close_geometry_dialog()
         self._close_page_preview()
         self.selected = row
         self.include_path_var.set(False)
+        self.include_geometry_var.set(False)
         self.current_doc = None
         self.preview_sections = []
         self.section_box.configure(values=(),state="disabled")
@@ -676,6 +695,9 @@ class IndexaryWindow:
             detail += f"\nOCR: {len(completed)} of {len(empty)} pages with no native text checked."
             if completed == empty and doc.get("status") == "needs_ocr":
                 detail += " No text recognized; OCR was attempted."
+        maps = doc.get("metadata", {}).get(MAP_KEY, [])
+        if maps and not doc.get("stale"):
+            detail += f"\n{len(maps)} PDF text page map(s) saved."
         self.detail_var.set(detail)
         if doc.get("stale"):
             self.preview_sections = []
@@ -718,9 +740,11 @@ class IndexaryWindow:
     def _update_page_button(self) -> None:
         page = self._selected_page()
         self.page_button.configure(text=f"View PDF page {page}" if page is not None else "View original PDF page",
-                                   state="normal" if page is not None and not self.ocr_busy and not self.closing else "disabled")
+                                   state="normal" if page is not None and not self.ocr_busy and not self.geometry_busy and not self.closing else "disabled")
         self.supplemental_button.configure(text=f"OCR page {page} (supplemental)..." if page is not None else "OCR selected page...",
             state="normal" if eligible_supplemental_page(self.current_doc, page) and not self.scan_busy and not self.action_busy and not self.closing else "disabled")
+        self.geometry_button.configure(text=f"Map PDF page {page} text..." if page is not None else "Map PDF page text...",
+            state="normal" if os.name == "nt" and geometry_page_available(self.current_doc, page) and not self.scan_busy and not self.action_busy and not self.closing else "disabled")
 
     def _close_page_preview(self) -> None:
         if self.visual_dialog is not None:
@@ -729,7 +753,7 @@ class IndexaryWindow:
 
     def _open_page_preview(self) -> None:
         page = self._selected_page()
-        if page is None or self.current_doc is None or self.ocr_busy or self.closing:
+        if page is None or self.current_doc is None or self.ocr_busy or self.geometry_busy or self.closing:
             return
         self._close_page_preview()
         source = self.current_doc["source"]
@@ -762,6 +786,10 @@ class IndexaryWindow:
         set_state(self.folder_button, chosen and bool(path) and not stale and not self.closing)
         set_state(self.export_button, chosen and not stale and not self.action_busy and not self.closing)
         set_state(self.include_path, chosen and not stale and not self.action_busy and not self.closing)
+        has_maps = bool(chosen and self.current_doc.get("metadata", {}).get(MAP_KEY))
+        set_state(self.include_geometry, has_maps and not stale and not self.action_busy and not self.closing)
+        if not has_maps or stale:
+            self.include_geometry_var.set(False)
         set_state(self.remove_button, chosen and not self.action_busy and not self.scan_busy and not self.closing)
 
     def _open_source(self, folder: bool) -> None:
@@ -775,7 +803,7 @@ class IndexaryWindow:
             messagebox.showerror("Cannot open source",str(exc),parent=self.root)
 
     def _add_files(self) -> None:
-        if self.scan_busy or self.ocr_busy or self.closing:
+        if self.scan_busy or self.ocr_busy or self.geometry_busy or self.closing:
             return
         from .extractors import SUPPORTED_EXTENSIONS
         pattern = " ".join("*"+ext for ext in sorted(SUPPORTED_EXTENSIONS))
@@ -784,14 +812,14 @@ class IndexaryWindow:
             self._start_scan([Path(p) for p in paths])
 
     def _add_folder(self) -> None:
-        if self.scan_busy or self.ocr_busy or self.closing:
+        if self.scan_busy or self.ocr_busy or self.geometry_busy or self.closing:
             return
         chosen = filedialog.askdirectory(parent=self.root,title="Choose a folder to index recursively",mustexist=True)
         if chosen:
             self._start_scan([Path(chosen)])
 
     def _start_scan(self, paths: list[Path]) -> None:
-        if self.ocr_busy or self.scan_busy or self.closing:
+        if self.ocr_busy or self.geometry_busy or self.scan_busy or self.closing:
             return
         self.scan_busy = True
         self.scan_cancel.clear()
@@ -822,6 +850,11 @@ class IndexaryWindow:
         threading.Thread(target=work,name="Indexary scan",daemon=True).start()
 
     def _cancel_scan(self) -> None:
+        if getattr(self, "geometry_busy", False):
+            self.geometry_cancel.set()
+            self.cancel_button.configure(state="disabled")
+            self.scan_var.set("Cancelling page map; waiting for local work to stop.")
+            return
         if self.ocr_busy:
             self.ocr_cancel.set()
             self.cancel_button.configure(state="disabled")
@@ -928,6 +961,85 @@ class IndexaryWindow:
             self._refresh()
         self._update_action_states()
 
+    def _start_geometry(self) -> None:
+        page = self._selected_page()
+        if (self.selected is None or not geometry_page_available(self.current_doc, page)
+                or self.scan_busy or self.action_busy or self.closing or os.name != "nt"):
+            return
+        from .library import ocr_revision
+        doc_id = self.selected["id"]
+        revision = ocr_revision(self.current_doc)
+        self.geometry_target = (doc_id, page, revision)
+        self.geometry_cancel.clear()
+        self.geometry_busy = self.action_busy = True
+        self._close_page_preview()
+        self.add_files_button.configure(state="disabled")
+        self.add_folder_button.configure(state="disabled")
+        self.cancel_button.configure(text="Cancel page map", state="normal")
+        self.progress.configure(mode="indeterminate")
+        self.progress.start(65)
+        self.scan_var.set(f"Mapping native text rectangles on PDF page {page} locally.")
+        self.action_generation += 1
+        token = self.action_generation
+        self._update_action_states()
+        def work():
+            try:
+                from .library import Library
+                with Library(self.workspace, reconcile=False) as library:
+                    record = library.map_pdf_geometry(doc_id, page, expected_revision=revision,
+                                                      cancel=self.geometry_cancel.is_set)
+                self.output.put(("geometry_done", token, record, None))
+            except Exception as exc:
+                self.output.put(("geometry_done", token, None, one_line(str(exc), 280) or "Page map did not complete."))
+        threading.Thread(target=work, name="Indexary page map", daemon=True).start()
+
+    def _finish_geometry(self, record, error) -> None:
+        target = self.geometry_target
+        self.geometry_target = None
+        self.geometry_busy = self.action_busy = False
+        self.progress.stop()
+        self.progress.configure(mode="determinate", value=0)
+        self.cancel_button.configure(text="Cancel scan", state="disabled")
+        self.add_files_button.configure(state="normal")
+        self.add_folder_button.configure(state="normal")
+        if error or record is None:
+            self.scan_var.set(("Page map stopped: " if self.geometry_cancel.is_set() else "Page map not completed: ")
+                              + one_line(error or "No current record", 280))
+            if not self.closing:
+                self.current_doc = None
+                self.detail_generation += 1
+                self._refresh()
+        elif target is not None:
+            doc_id, page, revision = target
+            self.scan_var.set(f"PDF page {page} text map saved. Native text and search unchanged.")
+            # No modal for a stale selection if another row was chosen.
+            from .library import ocr_revision
+            if (not self.closing and self.selected is not None and self.selected.get("id") == doc_id
+                    and self._selected_page() == page and record.get("id") == doc_id and not record.get("stale")
+                    and self.current_doc is not None
+                    and ocr_revision(self.current_doc) in (revision, ocr_revision(record))):
+                result = next((item for item in record["metadata"].get(MAP_KEY, []) if item["page"] == page), None)
+                self.detail_generation += 1
+                self._render_details(record)
+                # Preserve the deliberate section/page choice across refresh.
+                active = next((i for i, section in enumerate(self.preview_sections)
+                               if section.get("locator", {}).get("page") == page), None)
+                if active is not None:
+                    self.section_box.current(active)
+                    self._display_section()
+                if result is not None:
+                    from .geometry_dialog import show_page_geometry
+                    palette = PALETTES.get(self.theme_var.get(), PALETTES["Light"])
+                    dialog = show_page_geometry(self.root, result, palette, self.body_font)
+                    self.geometry_dialog = dialog
+                    def closed(event):
+                        if event.widget is dialog and self.geometry_dialog is dialog:
+                            self.geometry_dialog = None
+                    dialog.bind("<Destroy>", closed, add="+")
+            elif not self.closing:
+                self._refresh()
+        self._update_action_states()
+
     def _run_action(self, kind: str, fn: Callable[[], Any]) -> None:
         if self.action_busy or self.closing:
             return
@@ -954,8 +1066,10 @@ class IndexaryWindow:
         target=filedialog.asksaveasfilename(parent=self.root,title="Export a JSON copy",initialdir=str(source.parent),initialfile=suggestion,defaultextension=".json",filetypes=(("JSON files","*.json"),))
         if target:
             include=self.include_path_var.get()
+            geometry=self.include_geometry_var.get()
             self.status_var.set("Exporting selected record…")
-            self._run_action("export_done",lambda lib:lib.export_json(doc_id,Path(target),include_path=include))
+            self._run_action("export_done",lambda lib:lib.export_json(doc_id,Path(target),include_path=include,
+                **({"include_geometry": True} if geometry else {})))
 
     def _remove(self) -> None:
         if self.selected is None or self.current_doc is None or self.action_busy or self.scan_busy or self.closing:
@@ -1009,6 +1123,8 @@ class IndexaryWindow:
                 self._update_action_states()
             elif kind=="ocr_done" and token==self.action_generation and self.ocr_busy:
                 self._finish_ocr(data,error)
+            elif kind=="geometry_done" and token==self.action_generation and self.geometry_busy:
+                self._finish_geometry(data,error)
             elif kind in ("export_done","remove_done") and token==self.action_generation:
                 self.action_busy=False
                 self._update_action_states()
@@ -1034,9 +1150,12 @@ class IndexaryWindow:
             return
         if self.ocr_busy and not messagebox.askyesno("Stop OCR and close?", "Cancel the local OCR pass and close when it stops?", parent=self.root):
             return
+        if self.geometry_busy and not messagebox.askyesno("Stop page map and close?", "Cancel the local page map and close when it stops?", parent=self.root):
+            return
         self.closing=True
+        self._close_geometry_dialog()
         self._close_page_preview()
-        if self.scan_busy or self.ocr_busy:
+        if self.scan_busy or self.ocr_busy or self.geometry_busy:
             self._cancel_scan()
         if not self.scan_busy and not self.action_busy:
             self.query_worker.close()
