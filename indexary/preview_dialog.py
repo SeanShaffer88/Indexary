@@ -24,13 +24,14 @@ class PagePreviewDialog:
         self.regions = ()
         self.filtered_regions = ()
         self.selected_region = None
+        self.plain_only = False
         self.max_edge = 1000
         self.active = False
         self.worker_thread: threading.Thread | None = None
         self.closed = False
         self.generation = 0
         self.cancel = threading.Event()
-        self.pending: tuple[int, int, int] | None = None
+        self.pending: tuple[int, int, int, bool] | None = None
         self.results: queue.Queue = queue.Queue()
         self.image: tk.PhotoImage | None = None
         self.window = tk.Toplevel(parent)
@@ -64,8 +65,10 @@ class PagePreviewDialog:
         self.overlay_status = tk.StringVar(value="No saved native map.")
         self.overlay_toggle = ttk.Checkbutton(map_tools,text="Show mapped regions",variable=self.overlay_var,command=self.toggle_regions)
         self.overlay_toggle.grid(row=0,column=0,sticky="w")
+        self.mode_button = ttk.Button(map_tools,text="Original image only",command=self.switch_preview_mode)
+        self.mode_button.grid(row=0,column=1,sticky="e")
         self.overlay_note = ttk.Label(map_tools,textvariable=self.overlay_status,wraplength=650)
-        self.overlay_note.grid(row=1,column=0,sticky="ew")
+        self.overlay_note.grid(row=1,column=0,columnspan=2,sticky="ew")
         map_tools.columnconfigure(0,weight=1)
         display = ttk.Frame(self.window, padding=(10, 0))
         display.grid(row=3, column=0, sticky="nsew")
@@ -89,7 +92,7 @@ class PagePreviewDialog:
         self.context.rowconfigure(4,weight=1)
         self.context.rowconfigure(6,weight=1)
         self.context.grid(row=0,column=2,rowspan=2,sticky="nsew")
-        ttk.Label(self.context,text="Find literal text in mapped regions",wraplength=210).grid(row=0,column=0,columnspan=2,sticky="w")
+        ttk.Label(self.context,text="Find literal native rectangle text",wraplength=210).grid(row=0,column=0,columnspan=2,sticky="w")
         self.find_var = tk.StringVar(value=self.search_query)
         font_option={"font":font} if font is not None else {}
         self.find_entry = ttk.Entry(self.context,textvariable=self.find_var,width=25,**font_option)
@@ -109,7 +112,7 @@ class PagePreviewDialog:
         self.region_list.configure(yscrollcommand=list_scroll.set)
         self.region_list.bind("<<ListboxSelect>>",self.region_selected)
         self.region_list.bind("<Return>",self.region_selected)
-        ttk.Label(self.context,text="Selected rectangle text").grid(row=5,column=0,columnspan=2,sticky="w")
+        ttk.Label(self.context,text="Native rectangle text (may include cropped text)",wraplength=210).grid(row=5,column=0,columnspan=2,sticky="w")
         self.region_text = tk.Text(self.context,width=27,height=5,wrap="word",takefocus=True,padx=5,pady=5,
                                    background=background,foreground=foreground,**font_option)
         self.region_text.grid(row=6,column=0,sticky="nsew")
@@ -138,10 +141,20 @@ class PagePreviewDialog:
         if page < 1 or (self.count is not None and page > self.count):
             return
         self.page = page
+        self.plain_only = False
         self.request()
 
     def zoom(self, edge: int) -> None:
         self.max_edge = edge
+        self.request()
+
+    def switch_preview_mode(self) -> None:
+        saved=self.maps.get(self.page)
+        if self.closed or not saved or saved["status"]!="ok":
+            return
+        self.plain_only=not self.plain_only
+        if not self.plain_only:
+            self.overlay_var.set(True)
         self.request()
 
     def request(self) -> None:
@@ -149,7 +162,11 @@ class PagePreviewDialog:
             return
         self.generation += 1
         self.cancel.set()
-        self.pending = (self.generation, self.page, self.max_edge)
+        self.pending = (self.generation, self.page, self.max_edge,self.plain_only)
+        saved=self.maps.get(self.page)
+        has_map=bool(saved and saved["status"]=="ok")
+        self.mode_button.configure(text="Try mapped preview" if self.plain_only else "Original image only",
+                                   state="normal" if has_map else "disabled")
         self.image = None
         self._clear_regions("Waiting for page rendering.")
         self.canvas.delete("all")
@@ -164,17 +181,19 @@ class PagePreviewDialog:
     def _start_pending(self) -> None:
         if self.closed or self.active or self.pending is None:
             return
-        generation, page, edge = self.pending
+        generation, page, edge, plain_only = self.pending
         self.pending = None
         self.cancel = threading.Event()
         cancel = self.cancel
         self.active = True
         saved=self.maps.get(page)
-        mapped=bool(saved and saved["status"]=="ok")
+        has_map=bool(saved and saved["status"]=="ok")
+        mapped=has_map and not plain_only
+        options={"include_mapping":True} if mapped else ({"strict_local":True} if has_map and plain_only else {})
         def worker() -> None:
             try:
                 value = render_pdf_page(self.path, self.digest, page, workspace=self.workspace,
-                                        cancel=cancel.is_set, max_edge=edge, **({"include_mapping":True} if mapped else {}))
+                                        cancel=cancel.is_set, max_edge=edge, **options)
                 self.results.put((generation, value, None))
             except PreviewError as exc:
                 self.results.put((generation, None, str(exc)))
@@ -203,7 +222,9 @@ class PagePreviewDialog:
             if token == self.generation:
                 self.stop.configure(state="disabled")
                 if error:
-                    self._clear_regions("No verified page image.")
+                    saved=self.maps.get(self.page)
+                    self._clear_regions("Mapped preview unavailable. Original image only retries with the same local file checks."
+                                        if saved and saved["status"]=="ok" and not self.plain_only else "No verified page image.")
                     self.status.set(error)
                 else:
                     try:
@@ -237,6 +258,9 @@ class PagePreviewDialog:
 
     def _load_regions(self, mapping) -> None:
         saved=self.maps.get(self.page)
+        if self.plain_only:
+            self._clear_regions("Original image only. Choose Try mapped preview to verify regions again.")
+            return
         if saved is None:
             self._clear_regions("No saved native map. Map this page from the main window.")
             return
@@ -254,7 +278,7 @@ class PagePreviewDialog:
         self.regions=regions
         self.overlay_toggle.configure(state="normal")
         total=len(saved["regions"])
-        self.overlay_status.set(f"{len(regions)} of {total} native rectangles intersect the crop. Not reading order or table cells.")
+        self.overlay_status.set(f"{len(regions)} of {total} native rectangles intersect the crop. Text may include cropped or hidden glyphs. Not OCR, reading order or table cells.")
         self.toggle_regions()
 
     def toggle_regions(self) -> None:

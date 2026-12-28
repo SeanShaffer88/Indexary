@@ -70,8 +70,11 @@ def _worker_command(path: Path, digest: str, page: int, max_edge: int) -> tuple[
 
 def render_pdf_page(path: Path, expected_sha256: str, page: int, *, workspace: Path,
                     cancel: Callable[[], bool] | None = None, max_edge: int = 1300,
-                    timeout: float = 20.0, include_mapping: bool = False):
-    """Return capped RGB PNG; no disk cache. Each invocation verifies source bytes."""
+                    timeout: float = 20.0, include_mapping: bool = False, strict_local: bool = False):
+    """Return capped RGB PNG or (PNG, native mapping), no disk cache.
+    Context preview and its explicit plain-image retry both use strict local
+    admission, not the legacy preview path alone.
+    """
     if type(page) is not int or not 1 <= page <= 100_000:
         raise PreviewError("Invalid PDF page number.")
     if type(max_edge) is not int or not 128 <= max_edge <= MAX_EDGE or not 0 < timeout <= 60:
@@ -81,7 +84,7 @@ def render_pdf_page(path: Path, expected_sha256: str, page: int, *, workspace: P
     if cancel and cancel():
         raise PreviewCancelled("Preview cancelled.")
     try:
-        if include_mapping and os.name == "nt":
+        if (include_mapping or strict_local) and os.name == "nt":
             from .ocr import _local_stat
             path,workspace=Path(path),Path(workspace)
             _local_stat(path)
@@ -103,6 +106,8 @@ def render_pdf_page(path: Path, expected_sha256: str, page: int, *, workspace: P
     command, cwd = _worker_command(path, expected_sha256, page, max_edge)
     if include_mapping:
         command.append("--mapped")
+    elif strict_local:
+        command.append("--local")
     with tempfile.TemporaryFile(mode="w+b", dir=workspace) as output:
         try:
             proc = subprocess.Popen(command, cwd=cwd, stdin=subprocess.DEVNULL, stdout=output,

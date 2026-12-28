@@ -61,7 +61,9 @@ PDFium render operation: source SHA, physical page, pinned provider versions,
 crop bounds, rotation, bitmap dimensions, and all four actual
 FPDF_PageToDevice corner positions must match. Rectangles are clipped to the
 visible crop; wholly outside regions are not selectable. Overlapping
-rectangles may repeat words. Clicking an overlap selects the smallest
+rectangles may repeat words, and full native rectangle text may include cropped
+or hidden glyphs; literal filtering is not OCR or per-glyph visual proof.
+Clicking an overlap selects the smallest
 visible rectangle (then provider index); the keyboard list exposes every
 matching visible rectangle. No per-character match highlighting or inferred
 reading order, paragraphs, table cells, or reconstructed structure is claimed.
@@ -70,6 +72,9 @@ An unmapped page, partial/no-text map, unknown transform, different provider,
 or stale source cannot show a false overlay. Navigation and zoom regenerate
 the verified page image, discard prior overlays, and re-check map provenance;
 ordinary preview remains available when a rendered page has no qualified map.
+If the mapped render fails, **Original image only** retries without overlay
+through the same strict local admission checks. **Try mapped preview**
+rerenders and verifies again; no weaker source-path fallback is used.
 Nothing creates maps automatically, launches OCR, follows links, changes the
 source, changes FTS, or persists raster/overlay state.
 

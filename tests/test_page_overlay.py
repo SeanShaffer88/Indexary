@@ -119,8 +119,9 @@ class ActualOverlay(unittest.TestCase):
         with patch("indexary.ocr._local_stat",side_effect=OSError("synthetic fixed alias")), \
              patch("indexary.visual_preview.safe_open_target") as legacy, \
              patch("indexary.visual_preview.subprocess.Popen") as spawn:
-            with self.assertRaises(PreviewError):
-                render_pdf_page(Path("Z:/synthetic.pdf"),DIGEST,1,workspace=Path("Z:/synthetic"),include_mapping=True)
+            for options in ({"include_mapping":True},{"strict_local":True}):
+                with self.assertRaises(PreviewError):
+                    render_pdf_page(Path("Z:/synthetic.pdf"),DIGEST,1,workspace=Path("Z:/synthetic"),**options)
             legacy.assert_not_called()
             spawn.assert_not_called()
 
@@ -142,6 +143,9 @@ class ActualOverlay(unittest.TestCase):
                         for edge in (256,1000):
                             png,metadata=render_pdf_page(pdf,digest,number,workspace=folder,max_edge=edge,include_mapping=True)
                             size=png_dimensions(png)
+                            if number==1 and edge==256:
+                                ordinary=render_pdf_page(pdf,digest,number,workspace=folder,max_edge=edge,strict_local=True)
+                                self.assertEqual(ordinary,png)
                             regions=project_regions(saved,metadata,number,digest,size)
                             self.assertEqual(len(regions),2)
                             for region in regions:

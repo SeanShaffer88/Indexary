@@ -99,10 +99,10 @@ def _mapping(pdfium, raw, source_page, bitmap, page, digest):
         return None
 
 
-def render(path: Path, digest: str, page: int, max_edge: int, *, include_mapping=False):
+def render(path: Path, digest: str, page: int, max_edge: int, *, include_mapping=False, strict_local=False):
     if not 1 <= page <= 100_000 or not 128 <= max_edge <= MAX_EDGE:
         raise PreviewError("Invalid page or image limit.")
-    if include_mapping and os.name == "nt":
+    if (include_mapping or strict_local) and os.name == "nt":
         from .ocr import _local_stat
         try:
             _local_stat(path)
@@ -145,9 +145,10 @@ def render(path: Path, digest: str, page: int, max_edge: int, *, include_mapping
 
 def main(args: list[str] | None = None) -> int:
     args = sys.argv[1:] if args is None else args
-    if len(args) not in (4,5) or (len(args)==5 and args[4]!="--mapped"):
+    if len(args) not in (4,5) or (len(args)==5 and args[4] not in ("--mapped","--local")):
         return 2
-    include_mapping = len(args)==5
+    include_mapping = len(args)==5 and args[4]=="--mapped"
+    strict_local = len(args)==5 and args[4]=="--local"
     try:
         import resource
         resource.setrlimit(resource.RLIMIT_AS, (768 * 1024 * 1024, 768 * 1024 * 1024))
@@ -156,7 +157,7 @@ def main(args: list[str] | None = None) -> int:
     except (ImportError, OSError, ValueError):
         pass
     try:
-        value = render(Path(args[0]), args[1], int(args[2]), int(args[3]), include_mapping=include_mapping)
+        value = render(Path(args[0]), args[1], int(args[2]), int(args[3]), include_mapping=include_mapping,strict_local=strict_local)
         if include_mapping:
             png, mapping = value
             metadata = json.dumps(mapping, allow_nan=False, separators=(",", ":")).encode("ascii")

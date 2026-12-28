@@ -146,6 +146,14 @@ def run(scratch: Path | None = None) -> int:
             wait_for(root,lambda:dialog.image is not None and dialog.page==2 and not dialog.active and bool(dialog.regions),
                      "mapped page returns with bounded exact overlay",errors)
             assert dialog.context.winfo_ismapped() and len(dialog.canvas.find_withtag("region_overlay"))==2
+            dialog.mode_button.invoke()
+            wait_for(root,lambda:dialog.image is not None and not dialog.active and dialog.plain_only,
+                     "explicit original image only through guarded local worker",errors)
+            assert not dialog.regions and not dialog.context.winfo_ismapped() and not dialog.canvas.find_withtag("region_overlay")
+            dialog.mode_button.invoke()
+            wait_for(root,lambda:dialog.image is not None and not dialog.active and bool(dialog.regions),
+                     "explicit retry re-verifies mapped image",errors)
+            assert dialog.context.winfo_ismapped()
             assert hashlib.sha256(pdf.read_bytes()).hexdigest()==digest
             dialog.close()
             print("PASS contextual mapped regions, literal filtering, selected text, zoom, map/ordinary page transition",flush=True)
