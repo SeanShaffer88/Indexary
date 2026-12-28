@@ -123,3 +123,21 @@ Qualify frozen CLI help, scan, bounded search status, explicit OCR and repeat;
 run the app-owned synthetic baseline, exact-page preview and OCR GUI smoke paths
 on a free controlled Windows desktop, or an approved guest with exact local OCR
 dependencies. Native source and headless UI tests are not packaged acceptance.
+
+## 0.3.0-dev selected-page supplemental OCR
+
+Use the same exact three-distribution build recipe and dependencies from
+0.2.0-dev. Package metadata is now 0.3.0.dev0; keep Tesseract/Java/models
+unbundled. The source worker is identical in scope: explicit bounded page
+rendering only. The new CLI `ocr ID --page N` and inspector action record
+independent whole-page supplemental OCR, not replacement native text. Frozen
+qualification must cover both original image-only and mixed native+image
+fixtures, verified original hashes and source locators, explicit opt-in,
+cancellation, repeat, and native text preservation. Include the existing
+baseline and page-preview GUI checks. The expanded `--self-test-ocr` smoke
+exercises both OCR actions through actual GUI buttons and the actual worker
+with the trusted test-only provider chooser return substituted; it does not
+replace physical user acceptance. Start on an explicitly authorized separate
+graphical lane, never capture personal desktop content. Include a new
+commit/tree-specific source manifest and package file hashes rather than
+reuse any earlier qualification receipt.
