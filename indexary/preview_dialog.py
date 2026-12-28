@@ -116,6 +116,11 @@ class PagePreviewDialog:
         text_scroll=ttk.Scrollbar(self.context,orient="vertical",command=self.region_text.yview)
         text_scroll.grid(row=6,column=1,sticky="ns")
         self.region_text.configure(state="disabled",yscrollcommand=text_scroll.set)
+        # A read-only text box must not swallow Tab. Keep normal traversal
+        # for keyboard readers who want to return to the region controls.
+        self.region_text.bind("<Tab>",lambda _:self._leave_text(self.region_text,False))
+        self.region_text.bind("<Shift-Tab>",lambda _:self._leave_text(self.region_text,True))
+        self.region_text.bind("<ISO_Left_Tab>",lambda _:self._leave_text(self.region_text,True))
         self.context.grid_remove()
         self.canvas.bind("<Button-1>",self.region_clicked)
         message = ttk.Label(self.window, textvariable=self.status, padding=(10, 8), wraplength=430)
@@ -261,6 +266,13 @@ class PagePreviewDialog:
             self.context.grid_remove()
             self.canvas.delete("region_overlay")
             self.window.minsize(460,340)
+
+    @staticmethod
+    def _leave_text(widget, backwards: bool):
+        target=widget.tk_focusPrev() if backwards else widget.tk_focusNext()
+        if target is not None:
+            target.focus_set()
+        return "break"
 
     def _set_region_text(self, text: str) -> None:
         self.region_text.configure(state="normal")

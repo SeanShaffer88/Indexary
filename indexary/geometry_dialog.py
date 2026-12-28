@@ -38,6 +38,14 @@ def show_page_geometry(parent, result, palette, font, on_preview=None):
     if not result["regions"]:
         body.insert("end", "No native text rectangles returned. An image may still contain text; use explicit OCR if appropriate.")
     body.configure(state="disabled")
+    def leave_text(backwards):
+        target=body.tk_focusPrev() if backwards else body.tk_focusNext()
+        if target is not None:
+            target.focus_set()
+        return "break"
+    body.bind("<Tab>",lambda _:leave_text(False))
+    body.bind("<Shift-Tab>",lambda _:leave_text(True))
+    body.bind("<ISO_Left_Tab>",lambda _:leave_text(True))
     actions = ttk.Frame(window,padding=(12,0,12,12))
     actions.grid(row=2,column=0,sticky="ew")
     if on_preview is not None and result["status"]=="ok":
