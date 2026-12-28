@@ -61,7 +61,9 @@ class GeometrySchema(unittest.TestCase):
                          lambda v:v["regions"][0].update(bbox=[0,1,float("nan"),3]),
                          lambda v:v["regions"][0].update(bbox=[3,0,1,5]),
                          lambda v:v["regions"][0].update(text="x\0y"),
-                         lambda v:v["regions"][0].update(text="x"*(geo.MAX_REGION_TEXT+1))):
+                         lambda v:v["regions"][0].update(text="x"*(geo.MAX_REGION_TEXT+1)),
+                         lambda v:v["regions"][0].update(text="🦄"*(geo.MAX_REGION_TEXT//2+1)),
+                         lambda v:v["regions"][0].update(text="\ud800")):
             bad=copy.deepcopy(value);mutation(bad)
             with self.subTest(bad=str(bad)[:100]),self.assertRaises(geo.GeometryError):
                 geo.validate_geometry(bad,1,DIGEST)

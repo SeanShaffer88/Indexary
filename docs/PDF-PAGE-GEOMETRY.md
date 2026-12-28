@@ -60,9 +60,10 @@ An image-only no_text result does not prove an empty page.
   sandbox, race-proof filesystem boundary, or hard memory quota.
 - No PDF actions, form interaction, OCR, model download, external Java or
   network requests; no persistent raster or geometry provider process.
-- Failed/cancelled/stale operations preserve prior committed maps and native
-  search; the authoritative record and sidecar use existing recovery semantics.
-  Search/FTS is not updated by geometry.
+- Failed/cancelled operations preserve prior committed maps and native
+  search. A changed or inaccessible source suppresses stale search passages
+  and current geometry display; the historical receipt is retained by existing
+  index/sidecar recovery semantics. Successful geometry never updates FTS.
 
 Native qualification uses generated synthetic PDFs (interleaved columns,
 bordered table-like rectangles, crop and rotation, blank/encrypted pages,

@@ -64,7 +64,10 @@ def validate_geometry(value: dict, page: int, digest: str) -> dict:
                 or not valid_box(region["bbox"]) or not isinstance(region["text"], str)
                 or "\x00" in region["text"]):
             raise GeometryError("Invalid PDFium text rectangle.")
-        chars += len(region["text"])
+        try:
+            chars += len(region["text"].encode("utf-16-le")) // 2
+        except UnicodeError:
+            raise GeometryError("Invalid page geometry Unicode.") from None
         if chars > MAX_REGION_TEXT:
             raise GeometryError("Page geometry text limit exceeded.")
     status, reason, native = value["status"], value["reason"], value["native_chars"]
