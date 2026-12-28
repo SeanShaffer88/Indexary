@@ -10,7 +10,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from indexary.gui import IndexaryWindow
-from indexary.ocr_ui_logic import eligible_ocr_pages, ocr_page_counts, ocr_pass_summary, ocr_text_section, suggested_ocr_paths, validate_ocr_selection
+from indexary.ocr_ui_logic import eligible_ocr_pages, ocr_page_counts, ocr_pass_summary, ocr_text_section, suggested_ocr_paths, validate_ocr_selection, supplemental_pass_summary
 
 
 def revision(doc):
@@ -49,6 +49,14 @@ class OCRLogic(unittest.TestCase):
         status=ocr_pass_summary((1,2,3,4,5,6,7,8,9,10),result)
         self.assertIn('3 pages checked, 1 with recognized text',status)
         self.assertIn('7 eligible pages remain',status)
+
+    def test_supplemental_summary_distinguishes_no_text_and_truncation(self):
+        doc={"metadata":{"ocr_supplemental_pages":[{"page":2,"status":"ok","truncated":True}]}}
+        self.assertIn("truncated",supplemental_pass_summary(2,doc))
+        self.assertIn("native text unchanged",supplemental_pass_summary(2,doc))
+        doc["metadata"]["ocr_supplemental_pages"][0]={"page":2,"status":"no_text","truncated":False}
+        self.assertIn("no supplemental text recognized",supplemental_pass_summary(2,doc))
+        self.assertNotIn("searchable",supplemental_pass_summary(2,doc))
 
     def test_ocr_label_for_exact_and_shortened_result(self):
         doc=record([2]); section=next(s for s in doc['sections'] if s['kind']=='ocr_page')

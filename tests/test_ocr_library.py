@@ -142,6 +142,54 @@ class OcrLibraryTests(unittest.TestCase):
         self.assertTrue(self.library.search("replacement native"))
         self.assertFalse(self.library.search("old raster"))
 
+    @unittest.skipUnless(os.name == "nt", "Windows drive-remap admission")
+    def test_remapped_drive_refused_before_stat_digest_or_provider(self):
+        # Model a previously indexed local drive changing category. Never open
+        # the network or a real remapped path; only the drive-category call is
+        # substituted. Sidecar metadata and search suppress the old revision.
+        import ctypes
+        from unittest.mock import Mock
+        from indexary.library import _safe_stat
+        path = self.source
+        with patch.object(ctypes.windll.kernel32, "GetDriveTypeW", Mock(return_value=4)), patch(
+                "indexary.library._safe_stat", wraps=_safe_stat) as safe, patch("indexary.library._digest") as digest, patch(
+                "indexary.ocr_pdf.enrich_pdf_ocr") as helper, patch("indexary.ocr._local_stat") as strict:
+            with self.assertRaisesRegex(ValueError,r"Source changed"):
+                self.library.enrich_pdf_ocr(self.doc_id,self.provider,
+                                            supplemental_page=1,expected_revision=ocr_revision(self.before))
+            self.assertNotIn(path,[call.args[0] for call in safe.call_args_list])
+            digest.assert_not_called();helper.assert_not_called();strict.assert_not_called()
+            self.assertTrue(self.library.get_document(self.doc_id)["stale"])
+            self.assertTrue(self.mirror()["stale"])
+        self.assertFalse(self.library.search("native"))
+        self.assertEqual(path.read_bytes(),self.original_bytes)
+
+    @unittest.skipUnless(os.name == "nt", "Windows drive-remap admission")
+    def test_stale_lookup_remapped_drive_refuses_before_stat(self):
+        import ctypes
+        from unittest.mock import Mock
+        from indexary.library import _safe_stat
+        with patch.object(ctypes.windll.kernel32,"GetDriveTypeW",Mock(return_value=4)), patch(
+                "indexary.library._safe_stat",wraps=_safe_stat) as safe, patch("indexary.library._digest") as digest:
+            record=self.library.get_document(self.doc_id)
+            self.assertTrue(record["stale"])
+            self.assertNotIn(self.source,[call.args[0] for call in safe.call_args_list])
+            digest.assert_not_called()
+        self.assertFalse(self.library.search("native"))
+
+    @unittest.skipUnless(os.name == "nt", "Windows strict local OCR admission")
+    def test_ocr_refuses_fixed_drive_alias_before_component_stat_or_digest(self):
+        # GetDriveTypeW may still see a fixed drive; strict admission separately
+        # rejects a DOS alias/unknown mapping before visiting components.
+        with patch("indexary.ocr._drive_is_local",return_value=False), patch(
+                "indexary.ocr._local_component_stat") as component, patch(
+                "indexary.library._digest") as digest, patch("indexary.ocr_pdf.enrich_pdf_ocr") as helper:
+            with self.assertRaisesRegex(ValueError,"Source changed"):
+                self.library.enrich_pdf_ocr(self.doc_id,self.provider,
+                                            supplemental_page=1,expected_revision=ocr_revision(self.before))
+            component.assert_not_called();digest.assert_not_called();helper.assert_not_called()
+        self.assertFalse(self.library.search("native"))
+
     def test_provider_failure_and_invalid_replacement_preserve_index(self):
         for error in (ValueError("provider unavailable"), TimeoutError("provider timeout")):
             with patch("indexary.ocr_pdf.enrich_pdf_ocr", side_effect=error):

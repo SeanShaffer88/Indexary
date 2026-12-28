@@ -470,7 +470,9 @@ class Library:
         if row["stale_reason"]:
             return True
         try:
-            st = _safe_stat(Path(row["path"]))
+            # A previously indexed drive letter can be remapped after scan.
+            # Reject UNC/mapped paths again before any stat of the stored path.
+            st = _safe_stat(_absolute(row["path"]))
             if not stat.S_ISREG(st.st_mode) or (st.st_size, st.st_mtime_ns) != (row["size_bytes"], row["mtime_ns"]):
                 raise ValueError("Source changed; rescan required")
         except FileNotFoundError:
@@ -933,7 +935,16 @@ class Library:
 
         def source_identity(expected=None):
             try:
-                st = _safe_stat(path)
+                admitted = _absolute(path)
+                # Windows OCR requires stricter local drive/component admission
+                # than general indexing; apply it before hashing, not merely
+                # when the renderer later opens the source. POSIX provider
+                # remains unsupported (the renderer independently refuses it).
+                if os.name == "nt":
+                    from .ocr import _local_stat
+                    st = _local_stat(admitted)
+                else:
+                    st = _safe_stat(admitted)
                 if (not stat.S_ISREG(st.st_mode)
                     or (st.st_size, st.st_mtime_ns) != (row["size_bytes"], row["mtime_ns"])
                     or (expected is not None and _signature(st) != _signature(expected))

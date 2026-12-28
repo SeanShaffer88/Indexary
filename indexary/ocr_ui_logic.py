@@ -123,5 +123,6 @@ def supplemental_pass_summary(page: int, result: Mapping[str, Any]) -> str:
     if receipt is None:
         return "Supplemental OCR did not add a page receipt."
     if receipt.get("status") == "ok":
-        return f"Page {page}: supplemental OCR searchable; native text unchanged (may repeat)."
+        capped = " OCR text truncated by extraction limits." if receipt.get("truncated") else ""
+        return f"Page {page}: supplemental OCR searchable; native text unchanged (may repeat)." + capped
     return f"Page {page}: no supplemental text recognized; native text unchanged."
