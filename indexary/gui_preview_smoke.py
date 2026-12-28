@@ -113,13 +113,29 @@ def run(scratch: Path | None = None) -> int:
             wait_for(root,lambda:dialog.context.winfo_ismapped(),"mapped region pane",errors)
             assert len(dialog.filtered_regions)==1 and len(dialog.canvas.find_withtag("region_overlay"))==2
             dialog.window.geometry("680x500")
-            root.update_idletasks()
-            # Compact view keeps all contextual controls on-screen; this is
-            # Tk geometry inspection, not physical display/DPI certification.
-            for widget in (dialog.overlay_toggle,dialog.find_entry,dialog.region_list,dialog.region_text):
-                assert widget.winfo_ismapped()
-                assert widget.winfo_rootx()+widget.winfo_width() <= dialog.window.winfo_rootx()+dialog.window.winfo_width()+1
-                assert widget.winfo_rooty()+widget.winfo_height() <= dialog.window.winfo_rooty()+dialog.window.winfo_height()+1
+            # A native window manager resize is asynchronous. Wait for real
+            # Configure/layout delivery, not just Tk idle requests.
+            controls=(dialog.overlay_toggle,dialog.mode_button,dialog.find_entry,dialog.region_list,dialog.region_text)
+            def compact_bounds(widget):
+                return (widget.winfo_rootx()-dialog.window.winfo_rootx(),widget.winfo_rooty()-dialog.window.winfo_rooty(),
+                        widget.winfo_width(),widget.winfo_height())
+            def compact_ready():
+                if (dialog.window.winfo_width(),dialog.window.winfo_height())!=(680,500):
+                    return False
+                return all(w.winfo_ismapped() and (b:=compact_bounds(w))[0]>=0 and b[1]>=0 and
+                           b[0]+b[2]<=681 and b[1]+b[3]<=501 for w in controls)
+            try:
+                wait_for(root,compact_ready,"settled compact mapped controls at 680x500",errors,limit=5)
+            except AssertionError:
+                print("COMPACT CONTROL BOUNDS",[(w.winfo_class(),compact_bounds(w)) for w in controls],
+                      "window",(dialog.window.winfo_width(),dialog.window.winfo_height()),flush=True)
+                raise
+            # Check keyboard traversal in Tk without stealing actual foreground.
+            for backwards in (False,True):
+                target=dialog.region_text.tk_focusPrev() if backwards else dialog.region_text.tk_focusNext()
+                assert target is not None and target!=dialog.region_text and target.winfo_viewable()
+                assert dialog._leave_text(dialog.region_text,backwards)=="break"
+                assert dialog.window.focus_lastfor()==target
             assert dialog.find_var.get()=="onlysecondpage" and dialog.region_list.size()==1
             dialog.region_list.selection_set(0)
             dialog.region_list.event_generate("<<ListboxSelect>>")
