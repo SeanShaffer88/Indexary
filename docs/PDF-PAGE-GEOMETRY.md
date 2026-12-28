@@ -54,7 +54,9 @@ An image-only no_text result does not prove an empty page.
   page-map JSON per document. Partial status identifies a count/text/rectangle
   limit; unprocessed rectangles are not invented or truncated silently.
 - PDF snapshot is read-only, capped at 64 MiB, exact indexed SHA-256. A strict
-  local drive/component check precedes file reads in both parent and worker.
+  local drive/component check precedes file reads in both parent and worker;
+  the frozen worker or development module/interpreter and working directory
+  are admitted before launch.
   A local Windows subprocess is limited to 20 seconds, with cancellation and
   direct-child termination. Native parser isolation is not a hardened OS
   sandbox, race-proof filesystem boundary, or hard memory quota.

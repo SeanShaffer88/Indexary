@@ -210,6 +210,23 @@ class NativeGeometry(unittest.TestCase):
             geo.map_pdf_page(self.pdf,"0"*64,1,workspace=self.root)
         self.assertEqual(self.pdf.read_bytes(),self.original)
 
+    def test_source_mode_alias_refused_before_component_probe_or_spawn(self):
+        from indexary import ocr
+        real_drive=ocr._drive_is_local
+        real_component=ocr._local_component_stat
+        def drive(root):
+            return False if root.casefold()=="z:\\".casefold() else real_drive(root)
+        for scope,field,value in ((geo,"__file__",r"Z:\synthetic\indexary\pdf_geometry.py"),
+                                   (sys,"executable",r"Z:\synthetic\python.exe")):
+            with self.subTest(field=field),patch.object(scope,field,value),patch(
+                    "indexary.ocr._drive_is_local",side_effect=drive),patch(
+                    "indexary.ocr._local_component_stat",wraps=real_component) as component,patch(
+                    "indexary.pdf_geometry.subprocess.Popen") as spawn,patch.object(Path,"resolve",side_effect=AssertionError("must not resolve")):
+                with self.assertRaisesRegex(geo.GeometryError,"ordinary local"):
+                    geo.map_pdf_page(self.pdf,self.digest,1,workspace=self.root)
+                spawn.assert_not_called()
+                self.assertTrue(all(call.args[0].drive.casefold()!="z:" for call in component.call_args_list))
+
     def test_cancel_timeout_and_direct_child_cleanup(self):
         actual=subprocess.Popen;children=[]
         def spawn(*args,**kwargs):

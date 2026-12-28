@@ -132,8 +132,15 @@ def map_pdf_page(path: Path, digest: str, page: int, *, workspace: Path,
             _local_stat(worker)
             command = [str(worker), "--geometry", str(path), digest, str(page)]
         else:
-            cwd = Path(__file__).resolve().parent.parent
-            command = [sys.executable, "-m", "indexary.geometry_worker", str(path), digest, str(page)]
+            # Lexical paths only: resolving the development checkout could
+            # traverse an unverified alias before local admission.
+            module = Path(__file__).absolute()
+            _local_stat(module)
+            cwd = module.parent.parent
+            _local_stat(cwd, directory=True)
+            interpreter = Path(sys.executable).absolute()
+            _local_stat(interpreter)
+            command = [str(interpreter), "-m", "indexary.geometry_worker", str(path), digest, str(page)]
     except (OSError, ValueError) as exc:
         if isinstance(exc, GeometryError):
             raise
