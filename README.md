@@ -8,7 +8,7 @@ maintains a private library. Original documents stay where they are. The
 initial development version does not edit documents or run embedded content,
 and does not use online services.
 
-## 0.4.0-dev private development preview
+## 0.5.0-dev private development preview
 
 Python 3.11+ with Tk and SQLite FTS5, plus pypdf 6.21.4 for PDF text. The source
 distribution is MIT licensed; pypdf is BSD-3-Clause. Office Open XML

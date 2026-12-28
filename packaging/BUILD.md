@@ -156,3 +156,22 @@ dialog, read-only region text and coordinates, metadata-only export, and
 stale refusal. Run baseline and OCR GUI smoke unchanged. The map is PDFium
 native text rectangles, not inferred tables or reading order. See the exact
 source, package manifests and current native qualification receipt.
+
+
+## 0.5.0-dev contextual PDF reader
+
+Build the same three Windows x64 onedir entry points with pinned pypdf 6.21.4,
+pypdfium2 5.16.1 and PDFium DLL; no new dependencies. Version 0.5.0.dev0.
+The existing worker --preview route accepts an optional --mapped mode for
+bounded same-snapshot native transform metadata plus PNG, and --local for
+explicit plain-image retry through the same strict local admission.
+Ordinary legacy --preview output remains unchanged.
+
+Run the complete source suite and the existing frozen CLI regression before
+packaging. The --self-test-preview GUI fixture now exercises an actual
+verified saved-page overlay, direct mapped-page action, literal native
+rectangle filter, selected text, settled 680x500 layout and keyboard
+traversal, zoom/navigation, strict ordinary-image retry, and stale refusal.
+Use synthetic inputs only. Raw coordinates and rectangle text are not
+reconstructed reading order or table cells, and may include hidden or
+cropped glyphs; no per-glyph visual/OCR claim.
