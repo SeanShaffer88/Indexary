@@ -159,6 +159,51 @@ class EnrichmentTests(unittest.TestCase):
             clean = self.enrich(baseline([""]), FakeProvider([OCRResult("ok", "A\ud800B")]))
         self.assertEqual(clean["sections"][-1]["text"], "A?B")
 
+    def test_supplemental_one_native_page_and_default_separate(self):
+        original = baseline(["Native 1", "", "Native 3"])
+        first = FakeProvider([OCRResult("ok", "Native 3\nRaster signal")])
+        with patch.object(ocr_pdf, "_render", return_value=b"synthetic raster") as render:
+            mixed = self.enrich(original, first, supplemental_page=3)
+            self.assertEqual([call.args[2] for call in render.call_args_list], [3])
+        self.assertEqual(mixed["sections"][:-1], original["sections"])
+        self.assertEqual(mixed["sections"][-1]["locator"], {"page": 3, "source": "ocr_supplemental"})
+        self.assertEqual(mixed["metadata"]["ocr_supplemental_completed_pages"], [3])
+        self.assertEqual(mixed["metadata"]["ocr_supplemental_pages"][0]["scope"], "whole-page-supplemental")
+        with patch.object(ocr_pdf, "_render", return_value=b"synthetic raster") as render:
+            empty = self.enrich(mixed, FakeProvider([OCRResult("ok", "Other raster")]))
+            self.assertEqual([call.args[2] for call in render.call_args_list], [2])
+        with patch.object(ocr_pdf, "_render", return_value=b"synthetic raster") as render:
+            other = self.enrich(empty, FakeProvider([OCRResult("no_text")]), supplemental_page=1)
+            self.assertEqual([call.args[2] for call in render.call_args_list], [1])
+        self.assertEqual(other["metadata"]["ocr_supplemental_completed_pages"], [3, 1])
+        self.assertEqual(other["metadata"]["ocr_completed_pages"], [2])
+        self.assertEqual(other["sections"], empty["sections"])
+        with patch.object(ocr_pdf, "_render") as render:
+            self.assertEqual(self.enrich(other, FakeProvider([]), supplemental_page=3), other)
+            self.assertEqual(self.enrich(other, FakeProvider([])), other)
+            render.assert_not_called()
+
+    def test_supplemental_rejects_failed_empty_unvisited_stale_and_cancel(self):
+        original = baseline(["Native", "", "Native failed"])
+        original["metadata"]["failed_pages"] = [3]
+        original["metadata"]["page_count"] = 4
+        for page in (True, 0, -1, 2, 3, 4, 5):
+            with self.subTest(page=page), patch.object(ocr_pdf, "_render") as render:
+                with self.assertRaises(ocr_pdf.OCRPassError):
+                    self.enrich(original, FakeProvider([]), supplemental_page=page)
+                render.assert_not_called()
+        before = copy.deepcopy(original)
+        with patch.object(ocr_pdf, "_render", return_value=b"synthetic raster"):
+            with self.assertRaises(ocr_pdf.OCRPassCancelled):
+                self.enrich(original, FakeProvider([OCRResult("cancelled")]), supplemental_page=1)
+        self.assertEqual(original, before)
+        with patch.object(ocr_pdf, "_render", return_value=b"synthetic raster"):
+            mixed = self.enrich(original, FakeProvider([OCRResult("ok", "Image")]), supplemental_page=1)
+        mixed["metadata"]["ocr_supplemental_pages"][0]["source_sha256"] = "d"*64
+        with patch.object(ocr_pdf, "_render") as render, self.assertRaises(ocr_pdf.OCRPassError):
+            self.enrich(mixed, FakeProvider([]), supplemental_page=1)
+        render.assert_not_called()
+
     def test_missing_or_bad_provenance_refused_no_render(self):
         original = baseline([""])
         cases = []

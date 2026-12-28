@@ -25,6 +25,60 @@ RENDER_EDGE = 2400
 OCR_PROVIDER = "tesseract-local"
 RENDERER = "indexary-pdfium-preview-v1"
 OCR_WARNING_PREFIX = "Local OCR:"
+SUPPLEMENTAL_SCOPE = "whole-page-supplemental"
+SUPPLEMENTAL_KIND = "ocr_supplemental_page"
+SUPPLEMENTAL_SOURCE = "ocr_supplemental"
+
+
+def supplemental_label(page: int) -> str:
+    return f"PDF page {page} (supplemental OCR)"
+
+
+def supplemental_pages(extracted: dict) -> tuple[int, ...]:
+    """Successful native-text pages not previously explicitly OCR'd.
+
+    Eligibility is not image detection: the user chooses a page after review.
+    Reject inconsistent native/provenance records, never infer unknown pages.
+    """
+    if (not isinstance(extracted, dict) or extracted.get("format") != "pdf"
+            or extracted.get("stale") or extracted.get("status") not in ("ok", "partial", "needs_ocr")):
+        return ()
+    meta, sections = extracted.get("metadata"), extracted.get("sections")
+    if not isinstance(meta, dict) or not isinstance(sections, list):
+        return ()
+    count = meta.get("page_count")
+    if type(count) is not int or count < 1:
+        return ()
+    empty, failed = meta.get("pages_without_text", []), meta.get("failed_pages", [])
+    for values in (empty, failed):
+        if (not isinstance(values, list) or any(type(n) is not int or not 1 <= n <= min(count, MAX_PDF_PAGES) for n in values)
+                or len(set(values)) != len(values)):
+            return ()
+    native, seen = set(), set()
+    for section in sections:
+        if not isinstance(section, dict) or not isinstance(section.get("text"), str):
+            return ()
+        if section.get("kind") != "page":
+            continue
+        page = _page_number(section)
+        if page is None or page > min(count, MAX_PDF_PAGES) or page in seen:
+            return ()
+        seen.add(page)
+        if section["text"].strip():
+            native.add(page)
+    native -= set(empty) | set(failed)
+    records = meta.get("ocr_supplemental_pages", [])
+    completed = meta.get("ocr_supplemental_completed_pages", [])
+    if (not isinstance(records, list) or not isinstance(completed, list)
+            or len(records) != len(completed) or len(records) > MAX_PDF_PAGES
+            or any(type(n) is not int or n not in native for n in completed)
+            or len(set(completed)) != len(completed)
+            or any(not isinstance(r, dict) or type(r.get("page")) is not int
+                   or r.get("scope") != SUPPLEMENTAL_SCOPE for r in records)
+            or [r["page"] for r in records] != completed):
+        return ()
+    return tuple(sorted(native - set(completed)))
+
 NATIVE_EMPTY_WARNING = "Some PDF pages contain no extractable text; OCR may be needed."
 
 
@@ -93,6 +147,7 @@ def enrich_pdf_ocr(
     extracted: dict, path: Path, expected_sha256: str, provider: TesseractOCR,
     *, workspace: Path, cancel: Callable[[], bool] | None = None,
     progress: Callable[[int, int, int], None] | None = None,
+    supplemental_page: int | None = None,
 ) -> dict:
     """Return independent common extraction, or raise without publishing.
 
@@ -102,7 +157,9 @@ def enrich_pdf_ocr(
     (including timeout/cancel or changed capability) discards this invocation.
     Successful no-text recognition is recorded as such, not as proof a page
     is blank or fully transcribed. No OCR is attempted on failed/unvisited
-    native pages or pages with any existing nonempty text.
+    native pages. The default pass skips pages with nonempty text; one
+    explicitly selected, successful native page can receive separate whole-page
+    supplemental recognition without replacing the original text.
     """
     deadline = time.monotonic() + MAX_PASS_SECONDS
 
@@ -134,6 +191,8 @@ def enrich_pdf_ocr(
             or any(type(n) is not int or not 1 <= n <= min(page_count, MAX_PDF_PAGES) for n in empty)
             or len(set(empty)) != len(empty)):
         raise OCRPassError("Previous PDF page accounting is invalid.")
+    if supplemental_page is not None and (type(supplemental_page) is not int or supplemental_page <= 0):
+        raise OCRPassError("Choose one valid PDF page for supplemental OCR.")
     native_empty: set[int] = set()
     with_text: set[int] = set()
     prior_sections: set[int] = set()
@@ -185,7 +244,51 @@ def enrich_pdf_ocr(
             or any(type(n) is not int for n in completed)
             or completed != sorted(done)):
         raise OCRPassError("Previous OCR text and provenance disagree.")
-    pending = [page for page in sorted(empty) if page not in done and page not in with_text]
+    # Supplemental provenance is independent of the original empty-page pass.
+    # Validate even on repeats, without invoking the provider.
+    supplement = metadata.get("ocr_supplemental_pages", [])
+    supplement_done = metadata.get("ocr_supplemental_completed_pages", [])
+    if (not isinstance(supplement, list) or not isinstance(supplement_done, list)
+            or len(supplement) != len(supplement_done) or len(supplement) > MAX_PDF_PAGES
+            or any(type(n) is not int for n in supplement_done)
+            or len(set(supplement_done)) != len(supplement_done)):
+        raise OCRPassError("Previous supplemental OCR provenance is invalid.")
+    native_candidates = supplemental_pages({**extracted, "metadata": {
+        **metadata, "ocr_supplemental_pages": [], "ocr_supplemental_completed_pages": []}})
+    supplemental_ok = set()
+    for page, record in zip(supplement_done, supplement):
+        if (not isinstance(record, dict) or type(record.get("page")) is not int or record["page"] != page
+                or page not in native_candidates or record.get("scope") != SUPPLEMENTAL_SCOPE
+                or record.get("source_sha256") != expected_sha256 or record.get("provider") != OCR_PROVIDER
+                or record.get("renderer") != RENDERER or record.get("status") not in ("ok", "no_text")
+                or any(not isinstance(record.get(k), str) or not record[k] for k in ("version", "language"))
+                or any(not isinstance(record.get(k), str) or not re.fullmatch(r"[0-9a-f]{64}", record[k])
+                       for k in ("executable_sha256", "model_sha256"))
+                or type(record.get("truncated")) is not bool
+                or (record["status"] == "no_text" and record["truncated"])):
+            raise OCRPassError("Previous supplemental OCR provenance does not match this source.")
+        if record["status"] == "ok":
+            supplemental_ok.add(page)
+    found = set()
+    for section in sections:
+        if section.get("kind") == SUPPLEMENTAL_KIND:
+            page = _page_number(section)
+            if (page not in supplemental_ok or page in found or not section["text"].strip()
+                    or section["locator"] != {"page": page, "source": SUPPLEMENTAL_SOURCE}
+                    or section.get("label") != supplemental_label(page)):
+                raise OCRPassError("Previous supplemental OCR text and provenance disagree.")
+            found.add(page)
+    if found != supplemental_ok:
+        raise OCRPassError("Previous supplemental OCR text and provenance disagree.")
+    if supplemental_page is not None:
+        if supplemental_page in supplement_done:
+            return copy.deepcopy(extracted)
+        if supplemental_page not in native_candidates:
+            raise OCRPassError("Supplemental OCR requires a successfully extracted page with native text.")
+        pending = [supplemental_page]
+        done = set(supplement_done)
+    else:
+        pending = [page for page in sorted(empty) if page not in done and page not in with_text]
     result = copy.deepcopy(extracted)
     if not pending:
         return result
@@ -197,7 +300,7 @@ def enrich_pdf_ocr(
     renderer_version = _renderer_version()
     new_sections = result["sections"]
     new_metadata = result["metadata"]
-    records = new_metadata.setdefault("ocr_pages", [])
+    records = new_metadata.setdefault("ocr_supplemental_pages" if supplemental_page is not None else "ocr_pages", [])
     # Empty pages have actual 1-based native locators. Keep baseline sections
     # untouched and append independent OCR sections with distinct provenance.
     scheduled = pending[:MAX_PASS_PAGES]
@@ -239,8 +342,12 @@ def enrich_pdf_ocr(
             if len(text) > allowed:
                 text = text[:allowed]
                 truncated = True
-            new_sections.append({"kind": "ocr_page", "label": f"PDF page {page} (OCR)",
-                                 "locator": {"page": page, "source": "ocr"}, "text": text})
+            if supplemental_page is not None:
+                new_sections.append({"kind": SUPPLEMENTAL_KIND, "label": supplemental_label(page),
+                                     "locator": {"page": page, "source": SUPPLEMENTAL_SOURCE}, "text": text})
+            else:
+                new_sections.append({"kind": "ocr_page", "label": f"PDF page {page} (OCR)",
+                                     "locator": {"page": page, "source": "ocr"}, "text": text})
             total_chars += len(text)
             with_text.add(page)
         records.append({
@@ -251,6 +358,8 @@ def enrich_pdf_ocr(
             "renderer": RENDERER, "renderer_version": renderer_version,
             "truncated": truncated,
         })
+        if supplemental_page is not None:
+            records[-1]["scope"] = SUPPLEMENTAL_SCOPE
         done.add(page)
         new_count += 1
         if progress is not None:
@@ -261,6 +370,18 @@ def enrich_pdf_ocr(
         if total_chars >= MAX_TOTAL_CHARS or len(new_sections) >= MAX_SECTIONS:
             break
     remaining()
+    if supplemental_page is not None:
+        # Preserve native extraction status (supplemental OCR is a second
+        # observation of the same successfully indexed physical page).
+        new_metadata["ocr_supplemental_completed_pages"] = [r["page"] for r in records]
+        if len(warnings) < MAX_WARNINGS:
+            suffix = " No text recognized." if records[-1]["status"] == "no_text" else ""
+            if records[-1]["truncated"]:
+                suffix += " OCR text truncated by extraction limits."
+            result["warnings"].append(
+                f"{OCR_WARNING_PREFIX} supplemental whole-page recognition for page {supplemental_page}; "
+                "native text unchanged; OCR may duplicate native text or contain errors." + suffix)
+        return result
     new_metadata["ocr_completed_pages"] = sorted(done)
     remaining_pages = [page for page in sorted(empty) if page not in done and page not in with_text]
     unresolved = [page for page in sorted(empty) if page not in with_text]

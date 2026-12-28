@@ -3,9 +3,29 @@
 OCR is an explicit action on a selected, nonstale PDF containing pages where
 normal PDF text extraction found no text. Existing extracted text remains
 separate; OCR text can contain recognition errors. The original is not changed.
-Pages with any native extracted text are skipped, even if that text is only a
-typed header or footer beside a scanned image. This does not recognize every
-image in a mixed PDF page.
+The default missing-text pass still skips pages containing any native text.
+For one successfully indexed mixed page, select its section in the source
+inspector, optionally view the original, then choose **OCR page N
+(supplemental)...**. The confirmation names the exact page and explicitly
+discloses whole-page recognition, possible errors and duplicated native text.
+It does not infer whether an image is present or attempt region-only OCR.
+Native text and native extraction status remain unchanged, and the supplemental
+section and receipt have distinct labels/scope. A repeat on the same source
+revision is a no-op. The selected page and revision are bound to confirmation;
+changing either during setup prevents OCR. Failed, capped-unvisited and
+already-completed pages cannot be selected.
+
+CLI equivalent (same explicit local engine and model selection; use only the
+actual indexed document ID and 1-based page number):
+
+    python -m indexary --library INDEX ocr ID --page N --tesseract ENGINE --tessdata MODEL_DIR
+
+Omitting `--page` still uses the original empty-page-only pass. Supplemental OCR
+runs at most one page per request with the same time, size, cancellation and
+source-hash boundaries. The result is searchable under its real PDF page with
+locator source `ocr_supplemental`; local JSON records retain a separate
+`ocr_supplemental_pages` receipt with renderer, engine/model hashes and scope.
+This is not OCR layout reconstruction or an accuracy guarantee.
 
 1. Index a PDF as usual, then choose it in Library or Search.
 2. Choose **OCR missing text (N)…** in the source inspector. The dialog says

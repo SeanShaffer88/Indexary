@@ -20,7 +20,8 @@ from typing import Any, Callable, Mapping
 from .visual_preview import preview_page, search_summary
 from .preview_dialog import PagePreviewDialog
 from .ocr_dialog import choose_ocr_provider
-from .ocr_ui_logic import OCR_PASS_PAGES, eligible_ocr_pages, ocr_page_counts, ocr_pass_summary, ocr_text_section
+from .ocr_ui_logic import (OCR_PASS_PAGES, eligible_ocr_pages, ocr_page_counts, ocr_pass_summary, ocr_text_section,
+                           eligible_supplemental_page, supplemental_pass_summary, SUPPLEMENTAL_SOURCE)
 
 from .gui_logic import (OPENABLE, PALETTES, choose_preview, format_locator,
                         format_name, highlight_spans, one_line, readable_text,
@@ -97,6 +98,7 @@ class IndexaryWindow:
         self.ocr_busy = False
         self.ocr_cancel = threading.Event()
         self.ocr_pending_pages: tuple[int, ...] = ()
+        self.ocr_supplemental_page: int | None = None
         self.action_busy = False
         self.closing = False
         self.search_after: str | None = None
@@ -249,7 +251,7 @@ class IndexaryWindow:
         self.inspector_canvas.configure(yscrollcommand=outer_scroll.set)
         self.inspector_content = ttk.Frame(self.inspector_canvas, style="Panel.TFrame", padding=(0, 0, 3, 0))
         self.inspector_content.columnconfigure(0, weight=1)
-        self.inspector_content.rowconfigure(9, weight=1)
+        self.inspector_content.rowconfigure(10, weight=1)
         self.inspector_window = self.inspector_canvas.create_window(0, 0, window=self.inspector_content, anchor="nw")
         self.inspector_canvas.bind("<Configure>", self._queue_inspector_layout)
         self.inspector_content.bind("<Configure>", self._queue_inspector_layout)
@@ -272,10 +274,13 @@ class IndexaryWindow:
         self.page_button.grid(row=6, column=0, sticky="ew", pady=(0, 6))
         self.ocr_button = ttk.Button(self.inspector_content, text="OCR missing PDF text...", command=self._choose_ocr, state="disabled")
         self.ocr_button.grid(row=7, column=0, sticky="ew", pady=(0, 6))
+        self.supplemental_button = ttk.Button(self.inspector_content, text="OCR selected page...",
+                                              command=self._choose_supplemental_ocr, state="disabled")
+        self.supplemental_button.grid(row=8, column=0, sticky="ew", pady=(0, 6))
         self.extracted_label = ttk.Label(self.inspector_content, text="Extracted text (not original layout)", style="PanelMuted.TLabel", wraplength=250)
-        self.extracted_label.grid(row=8, column=0, sticky="ew", pady=(0, 4))
+        self.extracted_label.grid(row=9, column=0, sticky="ew", pady=(0, 4))
         text_frame = ttk.Frame(self.inspector_content, style="Panel.TFrame")
-        text_frame.grid(row=9, column=0, sticky="nsew")
+        text_frame.grid(row=10, column=0, sticky="nsew")
         text_frame.columnconfigure(0, weight=1)
         text_frame.rowconfigure(0, weight=1)
         self.preview = tk.Text(text_frame, font=self.body_font, wrap="word", width=32, height=6,
@@ -298,7 +303,7 @@ class IndexaryWindow:
         self.remove_button.grid(row=1, column=1, sticky="ew", pady=(6, 0), padx=(3, 0))
         self.include_path = ttk.Checkbutton(a, text="Include source path + metadata", variable=self.include_path_var, state="disabled", style="Panel.TCheckbutton")
         self.include_path.grid(row=2, column=0, columnspan=2, sticky="w", pady=(6, 0))
-        for widget in (self.inspector_path, self.section_box, self.page_button, self.ocr_button, self.preview):
+        for widget in (self.inspector_path, self.section_box, self.page_button, self.ocr_button, self.supplemental_button, self.preview):
             widget.bind("<FocusIn>", self._scroll_inspector_focus, add="+")
         self.panes.add(self.sidebar, weight=0)
         self.panes.add(self.center, weight=3)
@@ -697,7 +702,9 @@ class IndexaryWindow:
         section = self.preview_sections[i]
         self._close_page_preview()
         self.location_var.set(format_locator(section.get("locator")) or section_title(section))
-        self.extracted_label.configure(text="OCR-generated text (may contain errors)" if ocr_text_section(section, self.current_doc) else "Extracted text (not original layout)")
+        supplemental = section.get("locator", {}).get("source") == SUPPLEMENTAL_SOURCE
+        self.extracted_label.configure(text=("Supplemental whole-page OCR (may repeat native text)" if supplemental else
+            "OCR-generated text (may contain errors)" if ocr_text_section(section, self.current_doc) else "Extracted text (not original layout)"))
         self._set_preview(section.get("text") or "No extracted text in this section.")
         self._update_page_button()
 
@@ -712,6 +719,8 @@ class IndexaryWindow:
         page = self._selected_page()
         self.page_button.configure(text=f"View PDF page {page}" if page is not None else "View original PDF page",
                                    state="normal" if page is not None and not self.ocr_busy and not self.closing else "disabled")
+        self.supplemental_button.configure(text=f"OCR page {page} (supplemental)..." if page is not None else "OCR selected page...",
+            state="normal" if eligible_supplemental_page(self.current_doc, page) and not self.scan_busy and not self.action_busy and not self.closing else "disabled")
 
     def _close_page_preview(self) -> None:
         if self.visual_dialog is not None:
@@ -823,8 +832,13 @@ class IndexaryWindow:
             self.cancel_button.configure(state="disabled")
             self.scan_var.set("Stopping after current file…")
 
-    def _choose_ocr(self) -> None:
-        pages = eligible_ocr_pages(self.current_doc)
+    def _choose_supplemental_ocr(self) -> None:
+        page = self._selected_page()
+        if eligible_supplemental_page(self.current_doc, page):
+            self._choose_ocr(supplemental_page=page)
+
+    def _choose_ocr(self, *, supplemental_page: int | None = None) -> None:
+        pages = ((supplemental_page,) if eligible_supplemental_page(self.current_doc, supplemental_page) else ()) if supplemental_page is not None else eligible_ocr_pages(self.current_doc)
         if not pages or self.selected is None or self.scan_busy or self.action_busy or self.closing:
             return
         doc_id = self.selected["id"]
@@ -834,18 +848,20 @@ class IndexaryWindow:
         except (ImportError, ValueError, TypeError):
             self.scan_var.set("OCR revision validation is unavailable in this build.")
             return
-        config = choose_ocr_provider(self.root, str(self.selected.get("name", "PDF")), len(pages))
+        scope = {"supplemental_page": supplemental_page} if supplemental_page is not None else {}
+        config = choose_ocr_provider(self.root, str(self.selected.get("name", "PDF")), len(pages), **scope)
         # Pending refreshes can run during the nested modal. Do not apply a previous
         # record's confirmation to a newly selected document or revision.
         if config is None or self.selected is None or self.selected.get("id") != doc_id or self.current_doc is None or self.closing:
             return
-        if ocr_revision(self.current_doc) != approved_revision:
+        if (ocr_revision(self.current_doc) != approved_revision
+                or (supplemental_page is not None and self._selected_page() != supplemental_page)):
             self.scan_var.set("PDF record changed during OCR setup. Choose OCR again to confirm the current record.")
             return
-        self._start_ocr(config, expected_revision=approved_revision)
+        self._start_ocr(config, expected_revision=approved_revision, **scope)
 
-    def _start_ocr(self, config: tuple[Path, Path, str], *, expected_revision: str) -> None:
-        pages = eligible_ocr_pages(self.current_doc)
+    def _start_ocr(self, config: tuple[Path, Path, str], *, expected_revision: str, supplemental_page: int | None = None) -> None:
+        pages = ((supplemental_page,) if eligible_supplemental_page(self.current_doc, supplemental_page) else ()) if supplemental_page is not None else eligible_ocr_pages(self.current_doc)
         if not pages or self.selected is None or self.scan_busy or self.action_busy or self.closing:
             return
         from .library import ocr_revision
@@ -855,6 +871,7 @@ class IndexaryWindow:
         doc_id = self.selected["id"]
         self._close_page_preview()
         self.ocr_pending_pages = pages
+        self.ocr_supplemental_page = supplemental_page
         self.ocr_cancel.clear()
         self.ocr_busy = self.action_busy = True
         self.action_generation += 1
@@ -864,7 +881,9 @@ class IndexaryWindow:
         self.cancel_button.configure(text="Cancel OCR", state="normal")
         self.progress.configure(mode="indeterminate")
         self.progress.start(65)
-        self.scan_var.set(f"Recognizing up to {min(len(pages), OCR_PASS_PAGES)} of {len(pages)} PDF pages with no native extracted text locally. Original unchanged.")
+        self.scan_var.set(f"Recognizing page {supplemental_page} locally as supplemental OCR. Original unchanged."
+                          if supplemental_page is not None else
+                          f"Recognizing up to {min(len(pages), OCR_PASS_PAGES)} of {len(pages)} PDF pages with no native extracted text locally. Original unchanged.")
         self._update_action_states()
         def work() -> None:
             try:
@@ -875,7 +894,8 @@ class IndexaryWindow:
                     # Atomic approval boundary: the library checks this exact token
                     # from its own initial canonical row before provider/rendering.
                     result = library.enrich_pdf_ocr(doc_id, provider, cancel=self.ocr_cancel.is_set,
-                                                    expected_revision=expected_revision)
+                                                    expected_revision=expected_revision,
+                                                    **({"supplemental_page": supplemental_page} if supplemental_page is not None else {}))
                 self.output.put(("ocr_done", token, result, None))
             except Exception as exc:
                 # Display only the locally validated provider/library message, never
@@ -893,10 +913,12 @@ class IndexaryWindow:
         if error:
             self.scan_var.set(("OCR stopped: " if self.ocr_cancel.is_set() else "OCR not completed: ") + one_line(error, 280))
         elif data is not None:
-            self.scan_var.set(ocr_pass_summary(self.ocr_pending_pages, data))
+            page = getattr(self, "ocr_supplemental_page", None)
+            self.scan_var.set(supplemental_pass_summary(page, data) if page is not None else ocr_pass_summary(self.ocr_pending_pages, data))
         else:
             self.scan_var.set("OCR returned no record. Refresh the local library.")
         self.ocr_pending_pages = ()
+        self.ocr_supplemental_page = None
         # Refresh FTS rows and inspector; preserve current filter/query when possible.
         if not self.closing:
             # Keep the row identity for reselection, but disable actions against

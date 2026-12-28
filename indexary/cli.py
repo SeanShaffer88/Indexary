@@ -30,6 +30,7 @@ def main(argv: list[str] | None = None) -> int:
     ocr.add_argument("--tesseract", required=True, type=Path, help="Trusted local Tesseract executable")
     ocr.add_argument("--tessdata", required=True, type=Path, help="Trusted local language data directory")
     ocr.add_argument("--language", default="eng", help="Installed single OCR language (default eng)")
+    ocr.add_argument("--page", type=int, help="Explicitly recognize one indexed native-text PDF page as supplemental whole-page OCR (may duplicate native text)")
     export = commands.add_parser("export", help="Export JSON to a new file; source path and metadata omitted by default")
     export.add_argument("id", type=int)
     export.add_argument("destination", type=Path)
@@ -66,11 +67,16 @@ def main(argv: list[str] | None = None) -> int:
                 from .ocr import TesseractOCR
                 approved = library.get_document(args.id)
                 provider = TesseractOCR(args.tesseract, args.tessdata, args.language)
-                record = library.enrich_pdf_ocr(args.id, provider, expected_revision=ocr_revision(approved))
+                record = library.enrich_pdf_ocr(args.id, provider, expected_revision=ocr_revision(approved),
+                    **({"supplemental_page": args.page} if args.page is not None else {}))
                 metadata = record["metadata"]
                 result = {"id": record["id"], "status": record["status"],
                           "ocr_completed_pages": metadata.get("ocr_completed_pages", []),
                           "ocr_pages": metadata.get("ocr_pages", [])}
+                if args.page is not None:
+                    result.update(selected_page=args.page,
+                                  ocr_supplemental_completed_pages=metadata.get("ocr_supplemental_completed_pages", []),
+                                  ocr_supplemental_pages=metadata.get("ocr_supplemental_pages", []))
             elif args.command == "export":
                 result = {"exported": str(library.export_json(args.id, args.destination, args.include_path, include_layout=args.include_layout))}
             elif args.command == "remove":

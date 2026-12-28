@@ -145,8 +145,8 @@ try {
             self.assertTrue(all(p.name in allowed_files for p in library_path.rglob("*") if p.is_file()))
 
             # An image-only scan with an added tiny native header is a mixed
-            # page. The MVP deliberately refuses to OCR it, even though its
-            # image text remains inaccessible to native extraction.
+            # page. Default OCR must still skip it; explicit selected-page
+            # supplemental recognition is a distinct action.
             from pypdf import PdfWriter
             from pypdf.generic import DictionaryObject, NameObject, DecodedStreamObject
             from unittest.mock import patch
@@ -180,6 +180,33 @@ try {
                     self.assertEqual(library.enrich_pdf_ocr(mixed_id, provider), native)
                 helper.assert_not_called()
                 self.assertFalse(library.search('"SYNTHETIC ARCHIVE"'))
+                from indexary.library import ocr_revision
+                mixed_digest = hashlib.sha256(mixed_original).hexdigest()
+                supplemented = library.enrich_pdf_ocr(mixed_id, provider, supplemental_page=1,
+                                                       expected_revision=ocr_revision(native))
+                self.assertEqual(supplemented["status"], native["status"])
+                self.assertEqual(supplemented["sections"][:len(native["sections"])], native["sections"])
+                self.assertEqual(supplemented["metadata"]["ocr_supplemental_completed_pages"], [1])
+                receipt = supplemented["metadata"]["ocr_supplemental_pages"][0]
+                self.assertEqual((receipt["page"],receipt["source_sha256"],receipt["scope"],receipt["status"]),
+                                 (1,mixed_digest,"whole-page-supplemental","ok"))
+                hit = library.search('"SYNTHETIC ARCHIVE"')[0]
+                self.assertEqual(hit["locator"], {"page":1,"source":"ocr_supplemental"})
+                self.assertIn("7362", hit["text"])
+                self.assertIn("supplemental OCR",hit["label"])
+                self.assertTrue(any(result["locator"] == {"page":1} for result in library.search("Typed header")))
+                with patch.object(provider,"recognize_png") as recognize:
+                    self.assertEqual(library.enrich_pdf_ocr(mixed_id,provider,supplemental_page=1,
+                        expected_revision=ocr_revision(supplemented)),supplemented)
+                    recognize.assert_not_called()
+                self.assertEqual(library.scan([mixed])["skipped"],1)
+                self.assertEqual(library.get_document(mixed_id),supplemented)
+            with Library(root / "mixed-index") as reopened:
+                self.assertEqual(reopened.get_document(mixed_id),supplemented)
+                self.assertEqual(reopened.search('"SYNTHETIC ARCHIVE"')[0],hit)
+            allowed_files = {"indexary.sqlite3", "indexary.sqlite3-shm", "indexary.sqlite3-wal",
+                             f"document-{mixed_id}.json"}
+            self.assertTrue(all(p.name in allowed_files for p in (root / "mixed-index").rglob("*") if p.is_file()))
             self.assertEqual(mixed.read_bytes(), mixed_original)
 
 

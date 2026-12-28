@@ -35,6 +35,18 @@ class OcrCliTests(unittest.TestCase):
         self.assertNotIn("private", stdout.getvalue())
         self.assertEqual(stderr.getvalue(), "")
 
+    def test_selected_page_cli_explicit_revision_scope(self):
+        record = {"id":42,"status":"ok","metadata":{}}
+        args = ["ocr","42","--page","7","--tesseract","engine.exe","--tessdata","models"]
+        stdout = StringIO()
+        with patch("indexary.cli.Library") as lib, patch("indexary.ocr.TesseractOCR") as provider, redirect_stdout(stdout):
+            library = lib.return_value.__enter__.return_value
+            library.get_document.return_value = record
+            library.enrich_pdf_ocr.return_value = record
+            self.assertEqual(main(args),0)
+            library.enrich_pdf_ocr.assert_called_once_with(42,provider.return_value,expected_revision=ocr_revision(record),supplemental_page=7)
+        self.assertEqual(json.loads(stdout.getvalue())["selected_page"],7)
+
     def test_failed_ocr_returns_error_not_success_json(self):
         args = ["ocr","42","--tesseract","engine.exe","--tessdata","models"]
         stdout, stderr = StringIO(), StringIO()

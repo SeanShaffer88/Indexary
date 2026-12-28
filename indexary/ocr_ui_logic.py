@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from pathlib import Path
 from typing import Any, Mapping
+from .ocr_pdf import SUPPLEMENTAL_KIND, SUPPLEMENTAL_SOURCE, supplemental_pages
 import re
 
 # Keep the UI disclosure aligned with the library's bounded pass contract.
@@ -61,12 +62,12 @@ def eligible_ocr_pages(doc: Mapping[str, Any] | None) -> tuple[int, ...]:
 
 
 def ocr_text_section(section: Mapping[str, Any], doc: Mapping[str, Any] | None = None) -> bool:
-    if section.get('kind') == 'ocr_page':
+    if section.get('kind') in ('ocr_page', SUPPLEMENTAL_KIND):
         return True
     # An FTS hit may carry a shortened preview of a canonical OCR section.
     sections = doc.get('sections') if doc else None
     return isinstance(sections, list) and any(
-        isinstance(s, Mapping) and s.get('kind') == 'ocr_page' and s.get('locator') == section.get('locator')
+        isinstance(s, Mapping) and s.get('kind') in ('ocr_page', SUPPLEMENTAL_KIND) and s.get('locator') == section.get('locator')
         and s.get('label') == section.get('label') for s in sections)
 
 
@@ -105,3 +106,22 @@ def validate_ocr_selection(executable: str, model_dir: str, language: str) -> tu
     if not re.fullmatch(r'[a-zA-Z0-9_]{1,32}', lang) or lang.lower() == 'osd':
         raise ValueError('Enter one installed language model code, e.g. eng.')
     return exe_path, model_path, lang
+
+def eligible_supplemental_page(doc: Mapping[str, Any] | None, page: int | None) -> bool:
+    """UI only; authoritative extraction and transaction validate again."""
+    if not isinstance(doc, dict) or type(page) is not int:
+        return False
+    source = doc.get("source")
+    return (isinstance(source, dict) and bool(re.fullmatch(r"[0-9a-f]{64}", str(source.get("sha256", ""))))
+            and page in supplemental_pages(doc))
+
+
+def supplemental_pass_summary(page: int, result: Mapping[str, Any]) -> str:
+    metadata = result.get("metadata", {})
+    receipt = next((r for r in metadata.get("ocr_supplemental_pages", [])
+                    if r.get("page") == page), None)
+    if receipt is None:
+        return "Supplemental OCR did not add a page receipt."
+    if receipt.get("status") == "ok":
+        return f"Page {page}: supplemental OCR searchable; native text unchanged (may repeat)."
+    return f"Page {page}: no supplemental text recognized; native text unchanged."

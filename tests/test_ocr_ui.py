@@ -109,6 +109,21 @@ class UIState(unittest.TestCase):
             app._choose_ocr();app._start_ocr.assert_called_once_with(config,expected_revision=revision(app.current_doc))
             dialog.assert_called_once()
 
+    def test_supplemental_page_dialog_captures_page_and_revision(self):
+        app=self.app();app._start_ocr=Mock();app._selected_page=Mock(return_value=12)
+        config=(Path('trusted.exe'),Path('tessdata'),'eng')
+        with patch('indexary.gui.choose_ocr_provider',return_value=None):
+            app._choose_supplemental_ocr();app._start_ocr.assert_not_called()
+        def changed(*args,**kwargs):
+            app._selected_page.return_value=10;return config
+        with patch('indexary.gui.choose_ocr_provider',side_effect=changed):
+            app._choose_supplemental_ocr();app._start_ocr.assert_not_called()
+        app._selected_page.return_value=12
+        with patch('indexary.gui.choose_ocr_provider',return_value=config) as dialog:
+            app._choose_supplemental_ocr()
+            dialog.assert_called_once_with(app.root,'Synthetic',1,supplemental_page=12)
+            app._start_ocr.assert_called_once_with(config,expected_revision=revision(app.current_doc),supplemental_page=12)
+
     def test_background_ocr_action_and_refresh(self):
         app=self.app(); config=(Path('trusted.exe'),Path('tessdata'),'eng')
         provider=Mock(); lib=Mock(); lib.__enter__=Mock(return_value=lib); lib.__exit__=Mock(return_value=False)

@@ -72,6 +72,76 @@ class OcrLibraryTests(unittest.TestCase):
             self.assertEqual(reopened.get_document(self.doc_id), record)
             self.assertEqual(reopened.search("recovered")[0]["locator"], hit["locator"])
 
+    def test_supplemental_transaction_scope_revision_cancel_and_repeat(self):
+        from indexary.ocr import OCRCapability, OCRResult
+        from indexary import ocr_pdf
+        from unittest.mock import Mock
+        self.baseline["sections"].extend({"kind":"page","label":f"Page {n}","locator":{"page":n},"text":""} for n in (2,3))
+        self.library._save(self.source,self.source.stat(),self.sha,self.baseline)
+        self.before = self.library.get_document(self.doc_id)
+        cap = OCRCapability(True,"fixture version","a"*64,"b"*64,"eng")
+        provider = Mock()
+        provider.capability.return_value = cap
+        provider.recognize_png.return_value = OCRResult("ok","supplemental raster needle")
+        rev = ocr_revision(self.before)
+        with patch.object(ocr_pdf,"_render",return_value=b"fixture raster") as render:
+            for kwargs in ({"supplemental_page":1}, {"supplemental_page":1,"expected_revision":"f"*64},
+                           {"supplemental_page":False,"expected_revision":rev},
+                           {"supplemental_page":3,"expected_revision":rev}):
+                with self.assertRaises(ValueError):
+                    self.library.enrich_pdf_ocr(self.doc_id,provider,**kwargs)
+            render.assert_not_called()
+            provider.recognize_png.assert_not_called()
+            result = self.library.enrich_pdf_ocr(self.doc_id,provider,supplemental_page=1,expected_revision=rev)
+            self.assertEqual(render.call_count,1)
+            self.assertEqual(result["sections"][:-1],self.before["sections"])
+            self.assertEqual(result["metadata"]["pages_without_text"],[2,3])
+            self.assertEqual(result["metadata"]["ocr_supplemental_completed_pages"],[1])
+            self.assertEqual(result["metadata"]["ocr_supplemental_pages"][0]["source_sha256"],self.sha)
+            self.assertEqual(self.library.search("needle")[0]["locator"],{"page":1,"source":"ocr_supplemental"})
+            self.assertEqual(result,self.mirror())
+            self.assertEqual(self.library.enrich_pdf_ocr(self.doc_id,provider,supplemental_page=1,
+                             expected_revision=ocr_revision(result)),result)
+            self.assertEqual(render.call_count,1)
+            self.assertEqual(provider.recognize_png.call_count,1)
+        self.assertEqual(self.source.read_bytes(),self.original_bytes)
+
+    def test_supplemental_cancel_and_concurrent_reindex_do_not_commit(self):
+        from indexary.ocr import OCRCapability, OCRResult
+        from indexary import ocr_pdf
+        from unittest.mock import Mock
+        self.baseline["sections"].extend({"kind":"page","label":f"Page {n}","locator":{"page":n},"text":""} for n in (2,3))
+        self.library._save(self.source,self.source.stat(),self.sha,self.baseline)
+        self.before = self.library.get_document(self.doc_id)
+        provider = Mock()
+        provider.capability.return_value = OCRCapability(True,"fixture","a"*64,"b"*64,"eng")
+        rev = ocr_revision(self.before)
+        provider.recognize_png.return_value = OCRResult("cancelled")
+        with patch.object(ocr_pdf,"_render",return_value=b"fixture raster"):
+            with self.assertRaises(ocr_pdf.OCRPassCancelled):
+                self.library.enrich_pdf_ocr(self.doc_id,provider,supplemental_page=1,expected_revision=rev)
+        self.assertEqual(self.library.get_document(self.doc_id),self.before)
+        self.assertEqual(self.mirror(),self.before)
+        replacement = b"%PDF newer synthetic revision"
+        sha = hashlib.sha256(replacement).hexdigest()
+        def interleave(*args,**kwargs):
+            self.source.write_bytes(replacement)
+            with Library(self.library.workspace,reconcile=False) as other:
+                fresh = copy.deepcopy(self.baseline)
+                fresh["sections"][0]["text"] = "replacement native marker"
+                other._save(self.source,self.source.stat(),sha,fresh)
+            return OCRResult("ok","old raster marker")
+        provider.recognize_png.side_effect = interleave
+        with patch.object(ocr_pdf,"_render",return_value=b"fixture raster"):
+            with self.assertRaisesRegex(ValueError,"Source changed"):
+                self.library.enrich_pdf_ocr(self.doc_id,provider,supplemental_page=1,expected_revision=rev)
+        current = self.library.get_document(self.doc_id)
+        self.assertFalse(current["stale"])
+        self.assertEqual(current["source"]["sha256"],sha)
+        self.assertEqual(self.mirror(),current)
+        self.assertTrue(self.library.search("replacement native"))
+        self.assertFalse(self.library.search("old raster"))
+
     def test_provider_failure_and_invalid_replacement_preserve_index(self):
         for error in (ValueError("provider unavailable"), TimeoutError("provider timeout")):
             with patch("indexary.ocr_pdf.enrich_pdf_ocr", side_effect=error):

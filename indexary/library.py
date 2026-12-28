@@ -827,26 +827,32 @@ class Library:
         return json.loads(canonical)
 
     @staticmethod
-    def _validate_ocr_addition(before: dict, after: dict, source_sha: str) -> None:
+    def _validate_ocr_addition(before: dict, after: dict, source_sha: str, supplemental_page: int | None = None) -> None:
         """Reject accidental replacement, duplicate pages, or unbounded provenance."""
-        from .ocr_pdf import MAX_PASS_PAGES
+        from .ocr_pdf import (MAX_PASS_PAGES, SUPPLEMENTAL_KIND, SUPPLEMENTAL_SCOPE,
+                              SUPPLEMENTAL_SOURCE, supplemental_label, supplemental_pages)
         old_sections, new_sections = before["sections"], after["sections"]
         if new_sections[:len(old_sections)] != old_sections:
             raise ValueError("OCR attempted to replace indexed text")
         if after["warnings"][:len(before["warnings"])] != before["warnings"]:
             raise ValueError("OCR attempted to replace indexed warnings")
         old_meta, new_meta = before["metadata"], after["metadata"]
-        reserved = {"ocr_pages", "ocr_completed_pages"}
+        page_key = "ocr_supplemental_pages" if supplemental_page is not None else "ocr_pages"
+        complete_key = "ocr_supplemental_completed_pages" if supplemental_page is not None else "ocr_completed_pages"
+        reserved = {page_key, complete_key}
         if ({k:v for k,v in old_meta.items() if k not in reserved}
                 != {k:v for k,v in new_meta.items() if k not in reserved}):
             raise ValueError("OCR attempted to replace indexed metadata")
-        if after["status"] not in {before["status"], "partial"}:
+        allowed_status = {before["status"]} if supplemental_page is not None else {before["status"], "partial"}
+        if after["status"] not in allowed_status:
             raise ValueError("OCR attempted an unsupported extraction status change")
         missing = set(old_meta.get("pages_without_text", []))
-        prior = old_meta.get("ocr_completed_pages", [])
-        complete = new_meta.get("ocr_completed_pages", [])
-        provenance = old_meta.get("ocr_pages", [])
-        all_provenance = new_meta.get("ocr_pages", [])
+        if supplemental_page is not None:
+            missing = set(supplemental_pages(before))
+        prior = old_meta.get(complete_key, [])
+        complete = new_meta.get(complete_key, [])
+        provenance = old_meta.get(page_key, [])
+        all_provenance = new_meta.get(page_key, [])
         if not all(isinstance(value, list) for value in (prior, complete, provenance, all_provenance)):
             raise ValueError("Invalid OCR completion metadata")
         if (complete[:len(prior)] != prior or all_provenance[:len(provenance)] != provenance
@@ -854,19 +860,28 @@ class Library:
             raise ValueError("OCR attempted to replace prior page provenance")
         pages = complete[len(prior):]
         if (len(pages) > MAX_PASS_PAGES or any(type(p) is not int for p in complete)
-                or len(set(complete)) != len(complete) or not set(complete) <= missing):
+                or len(set(complete)) != len(complete)):
+            raise ValueError("Invalid OCR page coverage")
+        if supplemental_page is not None:
+            if pages not in ([], [supplemental_page]) or not set(pages) <= missing:
+                raise ValueError("OCR attempted a page outside the selected supplemental scope")
+        elif not set(complete) <= missing:
             raise ValueError("Invalid OCR page coverage")
         occupied = {section["locator"].get("page") for section in old_sections
                     if section["text"].strip()}
-        if set(pages) & occupied:
+        if supplemental_page is None and set(pages) & occupied:
             raise ValueError("OCR attempted to replace a native text page")
         expected_text_pages = []
         required = {"page", "status", "provider", "version", "language", "executable_sha256",
                     "model_sha256", "source_sha256", "renderer", "renderer_version", "truncated"}
+        if supplemental_page is not None:
+            required.add("scope")
         for page, receipt in zip(pages, all_provenance[len(provenance):]):
             if (not isinstance(receipt, dict) or set(receipt) != required or receipt["page"] != page
                     or receipt["status"] not in {"ok", "no_text"} or receipt["source_sha256"] != source_sha
-                    or type(receipt["truncated"]) is not bool):
+                    or type(receipt["truncated"]) is not bool
+                    or (supplemental_page is not None and receipt.get("scope") != SUPPLEMENTAL_SCOPE)
+                    or (receipt["status"] == "no_text" and receipt["truncated"])):
                 raise ValueError("Invalid OCR page provenance")
             for name in ("executable_sha256", "model_sha256", "source_sha256"):
                 if not isinstance(receipt[name], str) or not re.fullmatch(r"[0-9a-fA-F]{64}", receipt[name]):
@@ -883,12 +898,15 @@ class Library:
         if [item["locator"].get("page") for item in appended] != expected_text_pages:
             raise ValueError("OCR sections do not match completed page provenance")
         for section in appended:
-            if (section["kind"] != "ocr_page" or section["locator"].get("source") != "ocr"
+            kind, source = ((SUPPLEMENTAL_KIND, SUPPLEMENTAL_SOURCE)
+                            if supplemental_page is not None else ("ocr_page", "ocr"))
+            if (section["kind"] != kind or section["locator"] != {"page": section["locator"].get("page"), "source": source}
+                    or (supplemental_page is not None and section["label"] != supplemental_label(supplemental_page))
                     or not section["text"].strip() or len(section["text"].encode("utf-8")) > 256*1024):
                 raise ValueError("Invalid OCR text section")
 
     def enrich_pdf_ocr(self, doc_id: int, provider, *, cancel: Callable[[], bool] | None = None,
-                       expected_revision: str | None = None) -> dict:
+                       expected_revision: str | None = None, supplemental_page: int | None = None) -> dict:
         """Explicit, bounded OCR addition for one unchanged indexed PDF.
 
         OCR never replaces existing native text or other provider metadata.
@@ -896,6 +914,9 @@ class Library:
         """
         from .ocr_pdf import enrich_pdf_ocr
         _cancelled(cancel)
+        if supplemental_page is not None and (type(supplemental_page) is not int or supplemental_page <= 0
+                                             or not expected_revision):
+            raise ValueError("Supplemental OCR requires one explicit page and its approved document revision")
         row = self.conn.execute(
             "SELECT id,path,name,format,status,sha256,size_bytes,mtime_ns,stale_reason,canonical_json "
             "FROM documents WHERE id=?", (int(doc_id),)).fetchone()
@@ -935,11 +956,12 @@ class Library:
             raise ValueError("Invalid indexed OCR page numbers")
         if not set(completed) <= set(missing):
             raise ValueError("Invalid indexed OCR completion state")
-        if not set(missing) - set(completed):
+        if supplemental_page is None and not set(missing) - set(completed):
             return original
         try:
             enriched = enrich_pdf_ocr(json.loads(_json(baseline)), path, row["sha256"], provider,
-                                      workspace=self.workspace, cancel=cancel)
+                                      workspace=self.workspace, cancel=cancel,
+                                      **({"supplemental_page": supplemental_page} if supplemental_page is not None else {}))
         except (OSError, ValueError, TimeoutError):
             _cancelled(cancel)
             # No provider output was committed. A changed source, if observed,
@@ -951,7 +973,7 @@ class Library:
         if not isinstance(enriched, dict):
             raise ValueError("Invalid OCR result")
         enriched = _clean_result(enriched, "pdf")
-        self._validate_ocr_addition(baseline, enriched, row["sha256"])
+        self._validate_ocr_addition(baseline, enriched, row["sha256"], supplemental_page)
         if enriched == baseline:
             return original
         result = {**original, **enriched}

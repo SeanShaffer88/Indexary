@@ -51,8 +51,11 @@ memory isolation is not claimed. The app shows the extracted passage and its rea
 
 This preview adds bounded search recovery after indexed files move or change,
 an optional on-demand original PDF page viewer, and explicit local Tesseract OCR
-for selected PDF pages with no native extracted text. Any native text, including
-a typed header or footer beside a scanned image, excludes that page from OCR.
+for PDF pages with no native extracted text. The default skips pages containing
+native text. For a mixed page (typed header/footer with scanned content), select its
+indexed section and choose **OCR page N (supplemental)**, or use CLI
+`ocr ID --page N` with the same local engine options. Only that physical page is
+recognized; supplemental text is stored separately and may repeat native text.
 Recognition errors are possible. OCR needs an explicitly selected installed
 engine/model; nothing downloads or installs them. See [OCR setup](docs/OCR-GUI.md).
 
@@ -60,6 +63,6 @@ Use the optional project-local preview dependency, pinned pypdfium2 5.16.1, for
 PDF rendering. Experimental PDF geometry metadata is available only through the
 explicit qualified Linux-only layout route; Windows intentionally refuses it
 and keeps the native text index. See [PDF layout limits](docs/PDF-LAYOUT-EXPERIMENT.md).
-Office rendering, mixed-page OCR, nested archive extraction and page-accurate
+Office rendering, region-only OCR, nested archive extraction and page-accurate
 external viewer navigation remain future work. This is an unsigned private
 development preview, not a stable installer.

@@ -9,7 +9,7 @@ from tkinter import filedialog, ttk
 from .ocr_ui_logic import OCR_PASS_PAGES, suggested_ocr_paths, validate_ocr_selection
 
 
-def choose_ocr_provider(parent: tk.Tk, document_name: str, eligible: int) -> tuple[Path, Path, str] | None:
+def choose_ocr_provider(parent: tk.Tk, document_name: str, eligible: int, *, supplemental_page: int | None = None) -> tuple[Path, Path, str] | None:
     """Prompt only on a deliberate OCR action. Nothing executes until Start OCR."""
     window = tk.Toplevel(parent)
     window.title('Recognize text from PDF pages')
@@ -28,9 +28,13 @@ def choose_ocr_provider(parent: tk.Tk, document_name: str, eligible: int) -> tup
     model_var = tk.StringVar(window, value=model_default)
     lang_var = tk.StringVar(window, value='eng')
     error_var = tk.StringVar(window)
-    intro = ttk.Label(frame, text=f'{document_name[:120]}\nUp to {min(eligible,OCR_PASS_PAGES)} of {eligible} pages with no extracted native text in this pass. Existing extracted text and the original PDF stay unchanged.', wraplength=560, justify='left')
+    scope = (f'Page {supplemental_page}: recognize the entire selected page, including any scanned image text.'
+             if supplemental_page is not None else f'Up to {min(eligible,OCR_PASS_PAGES)} of {eligible} pages with no extracted native text in this pass.')
+    intro = ttk.Label(frame, text=f'{document_name[:120]}\n{scope} Existing extracted text and the original PDF stay unchanged.', wraplength=560, justify='left')
     intro.grid(row=0,column=0,columnspan=2,sticky='ew',pady=(0,8))
-    note = ttk.Label(frame, text='Confirm the suggested path or choose a trusted installed Tesseract executable and local tessdata directory. Starting OCR runs that executable locally; nothing is uploaded, downloaded or installed. Pages with any native text, even a typed header or footer beside a scanned image, are skipped. OCR text may contain recognition errors.',wraplength=560,justify='left',style='Muted.TLabel')
+    disclosure = ('Supplemental OCR may repeat native text already indexed on this page. It is kept separately and may contain recognition errors.'
+                  if supplemental_page is not None else 'Pages with any native text are skipped. OCR text may contain recognition errors.')
+    note = ttk.Label(frame, text='Confirm the suggested path or choose a trusted installed Tesseract executable and local tessdata directory. Starting OCR runs that executable locally; nothing is uploaded, downloaded or installed. ' + disclosure,wraplength=560,justify='left',style='Muted.TLabel')
     note.grid(row=1,column=0,columnspan=2,sticky='ew',pady=(0,12))
     ttk.Label(frame,text='Tesseract executable').grid(row=2,column=0,columnspan=2,sticky='w')
     exe_entry = ttk.Entry(frame,textvariable=exe_var)
