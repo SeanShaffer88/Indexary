@@ -7,6 +7,7 @@ The child process is time-bounded, not a security sandbox for native libraries.
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
@@ -69,8 +70,11 @@ def _worker_command(path: Path, digest: str, page: int, max_edge: int) -> tuple[
 
 def render_pdf_page(path: Path, expected_sha256: str, page: int, *, workspace: Path,
                     cancel: Callable[[], bool] | None = None, max_edge: int = 1300,
-                    timeout: float = 20.0) -> bytes:
-    """Return capped RGB PNG; no disk cache. Each invocation verifies source bytes."""
+                    timeout: float = 20.0, include_mapping: bool = False, strict_local: bool = False):
+    """Return capped RGB PNG or (PNG, native mapping), no disk cache.
+    Context preview and its explicit plain-image retry both use strict local
+    admission, not the legacy preview path alone.
+    """
     if type(page) is not int or not 1 <= page <= 100_000:
         raise PreviewError("Invalid PDF page number.")
     if type(max_edge) is not int or not 128 <= max_edge <= MAX_EDGE or not 0 < timeout <= 60:
@@ -80,12 +84,30 @@ def render_pdf_page(path: Path, expected_sha256: str, page: int, *, workspace: P
     if cancel and cancel():
         raise PreviewCancelled("Preview cancelled.")
     try:
+        if (include_mapping or strict_local) and os.name == "nt":
+            from .ocr import _local_stat
+            path,workspace=Path(path),Path(workspace)
+            _local_stat(path)
+            _local_stat(workspace,directory=True)
+            if getattr(sys,"frozen",False):
+                cwd=Path(sys.executable).absolute().parent
+                _local_stat(cwd,directory=True)
+                _local_stat(cwd/"worker"/"IndexaryWorker.exe")
+            else:
+                module=Path(__file__).absolute()
+                _local_stat(module)
+                _local_stat(module.parent.parent,directory=True)
+                _local_stat(Path(sys.executable).absolute())
         path = safe_open_target(path)
     except (OSError, ValueError):
         raise PreviewError("Original is missing or not a supported local regular file.") from None
     if path.suffix.lower() != ".pdf":
         raise PreviewError("Rendered page preview is supported for PDF only.")
     command, cwd = _worker_command(path, expected_sha256, page, max_edge)
+    if include_mapping:
+        command.append("--mapped")
+    elif strict_local:
+        command.append("--local")
     with tempfile.TemporaryFile(mode="w+b", dir=workspace) as output:
         try:
             proc = subprocess.Popen(command, cwd=cwd, stdin=subprocess.DEVNULL, stdout=output,
@@ -109,7 +131,20 @@ def render_pdf_page(path: Path, expected_sha256: str, page: int, *, workspace: P
             raw = output.read(MAX_OUTPUT + 1)
             if len(raw) > MAX_OUTPUT:
                 raise PreviewError("Page image exceeded the output limit.")
-            if proc.returncode == 0 and raw.startswith(b"OK\n"):
+            if proc.returncode == 0 and include_mapping and raw.startswith(b"OKMAP\n"):
+                if len(raw)<10:
+                    raise PreviewError("Invalid mapped page image.")
+                length=struct.unpack(">I",raw[6:10])[0]
+                if not 0<length<=1024 or len(raw)<10+length:
+                    raise PreviewError("Invalid mapped page image metadata.")
+                try:
+                    mapping=json.loads(raw[10:10+length].decode("ascii"))
+                except (ValueError,UnicodeError):
+                    raise PreviewError("Invalid mapped page image metadata.") from None
+                value=raw[10+length:]
+                png_dimensions(value,max_edge)
+                return value,mapping
+            if proc.returncode == 0 and not include_mapping and raw.startswith(b"OK\n"):
                 value = raw[3:]
                 png_dimensions(value, max_edge)
                 return value

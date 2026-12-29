@@ -31,11 +31,15 @@ def main(argv: list[str] | None = None) -> int:
     ocr.add_argument("--tessdata", required=True, type=Path, help="Trusted local language data directory")
     ocr.add_argument("--language", default="eng", help="Installed single OCR language (default eng)")
     ocr.add_argument("--page", type=int, help="Explicitly recognize one indexed native-text PDF page as supplemental whole-page OCR (may duplicate native text)")
+    geometry = commands.add_parser("map-page", help="Explicitly inspect and store native PDF text rectangles for one indexed page (Windows)")
+    geometry.add_argument("id", type=int)
+    geometry.add_argument("--page", required=True, type=int, help="1-based PDF page number")
     export = commands.add_parser("export", help="Export JSON to a new file; source path and metadata omitted by default")
     export.add_argument("id", type=int)
     export.add_argument("destination", type=Path)
     export.add_argument("--include-path", action="store_true", help="Include private source path and metadata")
     export.add_argument("--include-layout", action="store_true", help="Include experimental PDF geometry without private path or other metadata")
+    export.add_argument("--include-geometry", action="store_true", help="Include explicitly mapped PDF text regions without private path or other metadata")
     remove = commands.add_parser("remove", help="Remove one index entry and its owned JSON mirror; never delete original")
     remove.add_argument("id", type=int)
     commands.add_parser("gui", help="Open the local desktop app")
@@ -77,8 +81,13 @@ def main(argv: list[str] | None = None) -> int:
                     result.update(selected_page=args.page,
                                   ocr_supplemental_completed_pages=metadata.get("ocr_supplemental_completed_pages", []),
                                   ocr_supplemental_pages=metadata.get("ocr_supplemental_pages", []))
+            elif args.command == "map-page":
+                approved = library.get_document(args.id)
+                record = library.map_pdf_geometry(args.id, args.page, expected_revision=ocr_revision(approved))
+                result = next(item for item in record["metadata"]["pdf_page_geometry"] if item["page"] == args.page)
             elif args.command == "export":
-                result = {"exported": str(library.export_json(args.id, args.destination, args.include_path, include_layout=args.include_layout))}
+                result = {"exported": str(library.export_json(args.id, args.destination, args.include_path,
+                    include_layout=args.include_layout, **({"include_geometry": True} if args.include_geometry else {})))}
             elif args.command == "remove":
                 library.remove_document(args.id)
                 result = {"removed_index_entry": args.id}
