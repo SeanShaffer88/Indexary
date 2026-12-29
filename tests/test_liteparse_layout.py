@@ -47,6 +47,30 @@ class SchemaTests(unittest.TestCase):
         for refs in ([1],[0,0],[True],[]):
             s=sample();s["pages"][0]["blocks"][0]["rows"][0][0]["text_item_indices"]=refs
             with self.assertRaises(lp.LiteParseError):self.parse(s)
+    def test_table_item_bbox_and_text_must_match_cell(self):
+        s=sample();s["pages"][0]["text_items"][0]["x"]=200
+        with self.assertRaisesRegex(lp.LiteParseError,"does not intersect"):self.parse(s)
+        s=sample();s["pages"][0]["blocks"][0]["rows"][0][0]["text"]="different"
+        with self.assertRaisesRegex(lp.LiteParseError,"text does not match"):self.parse(s)
+        s=sample();s["pages"][0]["text_items"][0].update(x=99.75,width=.25)
+        self.assertEqual(self.parse(s)["status"],"ok")
+        s["pages"][0]["text_items"][0]["x"]=100.1
+        with self.assertRaisesRegex(lp.LiteParseError,"does not intersect"):self.parse(s)
+    def test_table_overlapping_cells_and_rows(self):
+        for rows_only in (False,True):
+            s=sample();table=s["pages"][0]["blocks"][0]
+            other={"text":"","bbox":{"x":50 if not rows_only else 0,
+                   "y":40 if rows_only else 0,"width":50 if not rows_only else 100,
+                   "height":40 if rows_only else 80},"text_item_indices":[]}
+            if rows_only:table["rows"].append([other])
+            else:table["rows"][0].append(other)
+            with self.assertRaisesRegex(lp.LiteParseError,"Overlapping or unordered"):self.parse(s)
+    def test_table_empty_cell_and_boundary_rounding(self):
+        s=sample();table=s["pages"][0]["blocks"][0]
+        table["rows"][0][0]["bbox"]["width"]=50.2
+        table["rows"][0].append({"text":"","bbox":{"x":50,"y":0,"width":50,"height":80},"text_item_indices":[]})
+        self.assertEqual(self.parse(s)["pages"][0]["tables"][0]["rows"][0][1]["text"],"")
+
     def test_duplicate_json_and_caps(self):
         with self.assertRaises(lp.LiteParseError): lp._parse(b'{"total_pages":2,"total_pages":2}',((600,780),(780,600)),SHA)
         with patch.object(lp,"MAX_OUTPUT",10):
@@ -95,6 +119,18 @@ class ActualPortableTests(unittest.TestCase):
             return raw
         with patch.object(lp,"_capture",side_effect=changed):
             with self.assertRaises(lp.LiteParseError):self.extract()
+    def test_changed_staged_runtime_rejected_after_capture(self):
+        real=lp._capture
+        for leaf in ("lit.exe","pdfium.dll"):
+            def changed(*args):
+                raw=real(*args)
+                (Path(args[1])/leaf).write_bytes(b"synthetic stage tampering")
+                return raw
+            with self.subTest(leaf=leaf),patch.object(lp,"_capture",side_effect=changed):
+                with self.assertRaises(lp.LiteParseError):self.extract()
+        self.assertEqual(hashlib.sha256(Path(EXE).read_bytes()).hexdigest(),lp.EXE_SHA256)
+        self.assertEqual(hashlib.sha256(Path(EXE).with_name("pdfium.dll").read_bytes()).hexdigest(),lp.DLL_SHA256)
+
     def test_actual_blank_scan_not_ocr(self):
         self.source.write_bytes((Path(FIXTURES)/"synthetic scan.pdf").read_bytes())
         self.sha=hashlib.sha256(self.source.read_bytes()).hexdigest()

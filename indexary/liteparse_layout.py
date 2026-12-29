@@ -30,6 +30,7 @@ MAX_ENTRIES = 10_000
 MAX_CHARS = 1_000_000
 TIMEOUT = 30.0
 COORDINATES = "rotated-crop-viewport-top-left-points"
+CELL_TOLERANCE_PT = 0.5
 NOTICE = ("Experimental native text and simple detected tables, not OCR. Reading order and "
           "cell semantics may be incorrect. No network sandbox is established. "
           "Coordinates are not Indexary native canvas rectangles.")
@@ -129,7 +130,7 @@ def _parse(raw: bytes, viewports: tuple[tuple[float, float], ...], source_sha: s
             if block["kind"] != "table":
                 continue  # No approximation of layout semantics outside simple tables.
             bounds = box(block.get("bbox"))
-            refs = indices(block.get("text_item_indices"))
+            refs = set(indices(block.get("text_item_indices")))
             rows = block.get("rows")
             if not isinstance(rows, list) or not rows or len(rows) > MAX_ENTRIES:
                 raise LiteParseError("Invalid table rows")
@@ -138,10 +139,12 @@ def _parse(raw: bytes, viewports: tuple[tuple[float, float], ...], source_sha: s
                 raise LiteParseError("Table exceeds cell limit")
             cells = []
             seen = set()
+            prior_row = None
             for row in rows:
                 if not isinstance(row, list) or len(row) != columns:
                     raise LiteParseError("Only rectangular simple tables are supported")
                 line = []
+                prior_cell = None
                 for cell in row:
                     count()
                     if not isinstance(cell, dict):
@@ -150,10 +153,35 @@ def _parse(raw: bytes, viewports: tuple[tuple[float, float], ...], source_sha: s
                     if seen.intersection(cr) or any(i not in refs for i in cr) or any(
                         cb[i] < bounds[i]-.01 for i in (0,1)) or any(cb[i] > bounds[i]+.01 for i in (2,3)):
                         raise LiteParseError("Ambiguous table cell references or bounds")
+                    # Simple axis-aligned cells: require row-major disjoint
+                    # bands (allow 0.5pt boundary rounding only). A glyph box
+                    # may extend beyond a cell, but its center must lie within
+                    # that cell, and the boxes must have positive overlap.
+                    if prior_cell is not None:
+                        tolerance = min(CELL_TOLERANCE_PT, .1*min(cb[2]-cb[0],prior_cell[2]-prior_cell[0]))
+                        if cb[0] < prior_cell[2]-tolerance:
+                            raise LiteParseError("Overlapping or unordered table cells")
+                    prior_cell = cb
+                    for i in cr:
+                        ib = items[i]["bbox"]
+                        center = [(ib[0]+ib[2])/2, (ib[1]+ib[3])/2]
+                        if (any(center[k] < cb[k]-CELL_TOLERANCE_PT or center[k] > cb[k+2]+CELL_TOLERANCE_PT for k in (0,1)) or
+                                any(min(ib[k+2],cb[k+2])-max(ib[k],cb[k]) <= 0 for k in (0,1))):
+                            raise LiteParseError("Table item does not intersect its cell")
+                    cell_text = text(cell.get("text"))
+                    if " ".join(cell_text.split()) != " ".join(" ".join(items[i]["text"] for i in cr).split()):
+                        raise LiteParseError("Table cell text does not match its referenced items")
                     seen.update(cr)
-                    line.append({"text": text(cell.get("text")), "bbox": cb, "item_indices": cr})
+                    line.append({"text": cell_text, "bbox": cb, "item_indices": cr})
+                row_top = min(c["bbox"][1] for c in line)
+                row_bottom = max(c["bbox"][3] for c in line)
+                if prior_row is not None:
+                    tolerance = min(CELL_TOLERANCE_PT,.1*min(row_bottom-row_top,prior_row[1]-prior_row[0]))
+                    if row_top < prior_row[1]-tolerance:
+                        raise LiteParseError("Overlapping or unordered table rows")
+                prior_row = (row_top,row_bottom)
                 cells.append(line)
-            if seen != set(refs):
+            if seen != refs:
                 raise LiteParseError("Incomplete table references")
             tables.append({"bbox": bounds, "rows": cells})
         pages.append({"page": n, "width": w, "height": h, "status": "ok" if items else "no_native_text",
@@ -249,8 +277,8 @@ def extract(source: Path, exe: Path, workspace: Path, source_sha: str,
         src_identity=_stage(source,staged,source_sha,MAX_PDF,cancel)
         exe_identity=_stage(exe,own_exe,EXE_SHA256,EXE_SIZE,cancel,EXE_SIZE)
         dll_identity=_stage(dll,own_dll,DLL_SHA256,DLL_SIZE,cancel,DLL_SIZE)
-        for p,d,l in ((staged,source_sha,MAX_PDF),(own_exe,EXE_SHA256,EXE_SIZE),(own_dll,DLL_SHA256,DLL_SIZE)):
-            _stage(p,None,d,l,cancel)
+        staged_pins = [(p,d,l,_stage(p,None,d,l,cancel)) for p,d,l in
+                       ((staged,source_sha,MAX_PDF),(own_exe,EXE_SHA256,EXE_SIZE),(own_dll,DLL_SHA256,DLL_SIZE))]
         win=os.environ.get("SystemRoot","")
         if not win: raise LiteParseError("SystemRoot unavailable")
         env={"SystemRoot":win,"WINDIR":win,"PATH":str(Path(win)/"System32"),"TEMP":name,"TMP":name,
@@ -264,5 +292,6 @@ def extract(source: Path, exe: Path, workspace: Path, source_sha: str,
         for p,d,l,idn in ((source,source_sha,MAX_PDF,src_identity),(exe,EXE_SHA256,EXE_SIZE,exe_identity),
                           (dll,DLL_SHA256,DLL_SIZE,dll_identity)):
             if _stage(p,None,d,l,cancel)!=idn: raise LiteParseError("Original file identity changed")
-        _stage(staged,None,source_sha,MAX_PDF,cancel)
+        for p,d,l,idn in staged_pins:
+            if _stage(p,None,d,l,cancel)!=idn: raise LiteParseError("Staged file identity changed")
         return _parse(raw,tuple(sizes),source_sha)

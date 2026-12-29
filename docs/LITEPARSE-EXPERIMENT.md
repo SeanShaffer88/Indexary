@@ -28,9 +28,14 @@ file bytes into a temporary workspace, rejects changed identities and digests,
 forces no OCR, no links, one worker, and empty model/data directories. It uses a
 small allowlisted environment and bounded piped stdout and deadline. Exact
 source/runtime identities and hashes are checked again after extraction; the
-original paths are not passed to the child. This is not a memory quota,
+original paths are not passed to the child. Staged source, executable and DLL
+identities and hashes are checked again after the child exits. This is not a memory quota,
 network sandbox, general process-tree sandbox or protection against an attacker
-with concurrent writes to the same account's working directory. Only trusted
+with concurrent writes to the same account's working directory. The stdout
+deadline kills and reaps the direct child, not an independently managed process
+tree; an unexpected descendant inheriting stdout could retain the pipe and
+leave a blocked daemon reader after the bounded join. Failure is returned, not
+a claim of descendant termination or isolation. Only trusted
 local inputs and a reviewed runtime are in scope. Production invocation needs
 independent Windows confinement qualification and additional error handling.
 
@@ -41,7 +46,12 @@ pages despite exit 0; `--max-pages 1` returned one of three pages despite exit 0
 Geometry uses rotated crop viewport, top-left origin, PDF points. It must never
 be treated as Indexary's bottom-left canvas geometry or pixel overlay receipt.
 Only bounded native text items and simple rectangular table cells/references
-are projected. Unknown paths/metadata are not retained. No guarantee of correct
+are projected. Row-major cell bands must not overlap beyond a 0.5-point rounding
+tolerance (and at most 10% of the smaller adjacent band); referenced item boxes need positive intersection and centers inside
+the corresponding cell with that same tolerance. Cell text must match the
+referenced items after whitespace normalization. These are consistency checks,
+not independent proof of inferred cell semantics. Unknown paths/metadata are
+not retained. No guarantee of correct
 reading order, merged cells, headings or OCR accuracy. This proof does not add
 an OCR route even though LiteParse itself supports one.
 
