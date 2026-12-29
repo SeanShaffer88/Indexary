@@ -158,10 +158,12 @@ native text rectangles, not inferred tables or reading order. See the exact
 source, package manifests and current native qualification receipt.
 
 
-## 0.5.0-dev contextual PDF reader
+## 0.6.0-dev contextual PDF reader integration
 
 Build the same three Windows x64 onedir entry points with pinned pypdf 6.21.4,
-pypdfium2 5.16.1 and PDFium DLL; no new dependencies. Version 0.5.0.dev0.
+pypdfium2 5.16.1 and PDFium DLL; no new dependencies. Version 0.6.0.dev0.
+The separate LiteParse developer experiment remains disconnected from the app;
+no LiteParse runtime is bundled and Windows structured layout remains unsupported.
 The existing worker --preview route accepts an optional --mapped mode for
 bounded same-snapshot native transform metadata plus PNG, and --local for
 explicit plain-image retry through the same strict local admission.

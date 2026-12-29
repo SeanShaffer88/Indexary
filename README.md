@@ -8,7 +8,7 @@ maintains a private library. Original documents stay where they are. The
 initial development version does not edit documents or run embedded content,
 and does not use online services.
 
-## 0.5.0-dev private development preview
+## 0.6.0-dev private development preview
 
 Python 3.11+ with Tk and SQLite FTS5, plus pypdf 6.21.4 for PDF text. The source
 distribution is MIT licensed; pypdf is BSD-3-Clause. Office Open XML
@@ -79,6 +79,9 @@ refuses it and keeps the native text index. See [PDF layout limits](docs/PDF-LAY
 The separate [LiteParse experiment](docs/LITEPARSE-EXPERIMENT.md) is a Windows
 developer-only qualification adapter, not connected to the app. Its
 coordinates and output are not native page maps or rendered overlays.
+This 0.6.0-dev successor reconciles the contextual PDF reader from 0.5.0-dev
+with the developer-only LiteParse experiment. It does not add a Windows
+LiteParse layout provider, new runtime dependency, or new user-facing feature.
 Office rendering, region-only OCR, nested archive extraction and page-accurate
 external viewer navigation remain future work. This is an unsigned private
 development preview, not a stable installer.
