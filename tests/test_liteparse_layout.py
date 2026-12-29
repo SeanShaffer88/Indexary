@@ -77,6 +77,37 @@ class SchemaTests(unittest.TestCase):
             with self.assertRaises(lp.LiteParseError):self.parse(sample())
         with patch.object(lp,"MAX_ENTRIES",1):
             with self.assertRaises(lp.LiteParseError):self.parse(sample())
+    def test_experimental_result_cannot_be_used_as_native_page_map(self):
+        from indexary import pdf_geometry as geo
+        from indexary.page_overlay import snapshot_maps, project_regions, expected_corners
+
+        result = self.parse(sample())
+        self.assertEqual(result["status"], "ok")
+        self.assertNotEqual(result["coordinates"], geo.COORDINATES)
+        self.assertEqual(snapshot_maps([result], SHA), {})
+        with self.assertRaises(geo.GeometryError):
+            geo.validate_geometry(result, 1, SHA)
+
+        # A receipt with native map keys, an exact source digest and a
+        # plausible renderer mapping still needs matching provider identity.
+        # LiteParse viewport points are not native canvas coordinates.
+        native = {"provider": geo.PROVIDER, "provider_version": geo.PROVIDER_VERSION,
+                  "pdfium_version": geo.PDFIUM_VERSION, "coordinates": geo.COORDINATES,
+                  "page": 1, "source_sha256": SHA, "page_bbox": [0, 0, 600, 780],
+                  "rotation": 0, "native_chars": 5, "regions_reported": 1,
+                  "status": "ok", "reason": None,
+                  "regions": [{"index": 0, "bbox": [10, 20, 40, 30], "text": "ALPHA"}]}
+        mapping = {"page": 1, "sha256": SHA, "provider_version": geo.PROVIDER_VERSION,
+                   "pdfium_version": geo.PDFIUM_VERSION, "coordinates": geo.COORDINATES,
+                   "bbox": native["page_bbox"], "rotation": 0, "size": [600, 780],
+                   "corners": expected_corners(0, 600, 780)}
+        self.assertEqual(len(project_regions(native, mapping, 1, SHA, (600, 780))), 1)
+        for foreign in (dict(native, provider=result["provider"]),
+                        dict(native, coordinates=result["coordinates"])):
+            self.assertEqual(snapshot_maps([foreign], SHA), {})
+            with self.assertRaises(geo.GeometryError):
+                project_regions(foreign, mapping, 1, SHA, (600, 780))
+
     def test_all_blank_is_not_success(self):
         s=sample();s["pages"][0].update(text="",text_items=[],blocks=[])
         self.assertEqual(self.parse(s)["status"],"no_native_text")

@@ -822,7 +822,13 @@ class Library:
             raise KeyError(f"Document {doc_id} not found")
         self._check_stale(row)
         canonical = self.conn.execute("SELECT canonical_json FROM documents WHERE id=?", (int(doc_id),)).fetchone()[0]
-        return json.loads(canonical)
+        record = json.loads(canonical)
+        if record.get("stale"):
+            # Geometry is only meaningful for the exact indexed source bytes.
+            # Preserve the owned historical receipt on disk, but do not present
+            # its rectangles as a current page map.
+            record.get("metadata", {}).pop("pdf_page_geometry", None)
+        return record
 
     @staticmethod
     def _validate_ocr_addition(before: dict, after: dict, source_sha: str, supplemental_page: int | None = None) -> None:
@@ -1006,10 +1012,103 @@ class Library:
         self._mirror(row["id"], canonical)
         return result
 
-    def export_json(self, doc_id: int, dest: Path, include_path: bool = False, *, include_layout: bool = False) -> Path:
+    def map_pdf_geometry(self, doc_id: int, page: int, *, expected_revision: str,
+                         cancel: Callable[[], bool] | None = None) -> dict:
+        """Explicit selected-page metadata CAS. No native text or FTS writes."""
+        from .pdf_geometry import (MAP_KEY, MAX_MAP_BYTES, MAX_MAP_PAGES, geometry_page_available,
+                                   map_pdf_page, validate_geometry)
+        _cancelled(cancel)
+        if os.name != "nt":
+            raise ValueError("Local PDF geometry is qualified on Windows only.")
+        if type(page) is not int or not expected_revision:
+            raise ValueError("Page geometry requires an explicit page and approved document revision")
+        row = self.conn.execute(
+            "SELECT id,path,name,format,status,sha256,size_bytes,mtime_ns,stale_reason,canonical_json "
+            "FROM documents WHERE id=?", (int(doc_id),)).fetchone()
+        if row is None:
+            raise KeyError(f"Document {doc_id} not found")
+        expected = row["canonical_json"]
+        if expected_revision != hashlib.sha256(expected.encode("utf-8")).hexdigest():
+            raise ValueError("Document index changed since page-map approval; review and retry")
+        record = json.loads(expected)
+        if not geometry_page_available(record, page) or row["stale_reason"]:
+            raise ValueError("Page map needs an indexed, current PDF page")
+        path = Path(row["path"])
+
+        def identity(prior=None):
+            try:
+                from .ocr import _local_stat
+                st = _local_stat(_absolute(path))
+                if ((st.st_size, st.st_mtime_ns) != (row["size_bytes"], row["mtime_ns"])
+                        or (prior is not None and _signature(st) != _signature(prior))
+                        or _digest(path, st, cancel) != row["sha256"]):
+                    raise ValueError("Source bytes changed")
+                return st
+            except (OSError, ValueError) as exc:
+                self._mark_stale(row, "Source changed or inaccessible during page mapping; rescan required")
+                raise ValueError("Source changed or inaccessible; rescan before page mapping") from exc
+
+        original_identity = identity()
+        maps = record["metadata"].get(MAP_KEY, [])
+        if not isinstance(maps, list) or len(maps) > MAX_MAP_PAGES:
+            raise ValueError("Invalid stored page geometry metadata")
+        stored = {}
+        for value in maps:
+            n = value.get("page") if isinstance(value, dict) else None
+            if not geometry_page_available(record, n) or n in stored:
+                raise ValueError("Invalid stored page geometry page")
+            stored[n] = validate_geometry(value, n, row["sha256"])
+        if len(_json(maps).encode("utf-8")) > MAX_MAP_BYTES:
+            raise ValueError("Stored page geometry exceeds document map budget")
+        if page in stored:
+            # Revalidate source bytes even for a repeated cached map; ensure a
+            # newer concurrent canonical record was not replaced or displayed.
+            current = self.conn.execute("SELECT canonical_json,stale_reason FROM documents WHERE id=?", (row["id"],)).fetchone()
+            if current is None or current[0] != expected or current[1]:
+                raise ValueError("Document index changed during page mapping; retry")
+            return record
+        if len(maps) >= MAX_MAP_PAGES:
+            raise ValueError(f"Document page geometry limit reached ({MAX_MAP_PAGES} maps)")
+        try:
+            result = map_pdf_page(path, row["sha256"], page, workspace=self.workspace, cancel=cancel)
+        except (OSError, ValueError, TimeoutError):
+            _cancelled(cancel)
+            identity(original_identity)
+            raise
+        _cancelled(cancel)
+        identity(original_identity)
+        result = validate_geometry(result, page, row["sha256"])
+        updated_maps = [*maps, result]
+        if len(_json(updated_maps).encode("utf-8")) > MAX_MAP_BYTES:
+            raise ValueError("Page geometry exceeds document map budget; previous maps retained")
+        record["metadata"][MAP_KEY] = updated_maps
+        canonical = _json(record)
+        if len(canonical.encode("utf-8")) > MAX_RECORD_BYTES:
+            raise ValueError("Page geometry exceeds canonical record size limit")
+        _cancelled(cancel)
+        with self.conn:
+            updated = self.conn.execute(
+                "UPDATE documents SET canonical_json=?,sidecar_dirty=1 "
+                "WHERE id=? AND canonical_json=? AND stale_reason=''",
+                (canonical, row["id"], expected))
+            if not updated.rowcount:
+                raise ValueError("Document index changed during page mapping; retry")
+            _cancelled(cancel)
+        self._mirror(row["id"], canonical)
+        return record
+
+    def export_json(self, doc_id: int, dest: Path, include_path: bool = False, *,
+                    include_layout: bool = False, include_geometry: bool = False) -> Path:
         record = self.get_document(doc_id)
         if record["stale"]:
             raise ValueError("Source changed or missing; rescan before exporting current content")
+        if include_path or include_geometry:
+            maps = record.get("metadata", {}).get("pdf_page_geometry", [])
+            if maps:
+                # User explicitly requests optional geometry. Verify the same
+                # original bytes even if timestamps/size were restored.
+                page = maps[0].get("page") if isinstance(maps, list) and isinstance(maps[0], dict) else None
+                record = self.map_pdf_geometry(doc_id, page, expected_revision=ocr_revision(record))
         dest = _absolute(dest)
         if dest.is_dir():
             dest = dest / (record["source"]["name"] + ".json")
@@ -1021,7 +1120,10 @@ class Library:
         if not include_path:
             record["source"].pop("path", None)
             layout = record["metadata"].get("pdf_layout") if include_layout else None
+            geometry = record["metadata"].get("pdf_page_geometry") if include_geometry else None
             record["metadata"] = {"pdf_layout": layout} if isinstance(layout, dict) else {}
+            if isinstance(geometry, list):
+                record["metadata"]["pdf_page_geometry"] = geometry
             record["metadata_omitted"] = True
         encoded = json.dumps(record, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
         # Exclusive creation protects originals and all existing files, regardless of suffix.

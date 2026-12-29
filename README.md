@@ -8,7 +8,7 @@ maintains a private library. Original documents stay where they are. The
 initial development version does not edit documents or run embedded content,
 and does not use online services.
 
-## 0.3.0-dev private development preview
+## 0.5.0-dev private development preview
 
 Python 3.11+ with Tk and SQLite FTS5, plus pypdf 6.21.4 for PDF text. The source
 distribution is MIT licensed; pypdf is BSD-3-Clause. Office Open XML
@@ -62,9 +62,23 @@ Recognition errors are possible. OCR needs an explicitly selected installed
 engine/model; nothing downloads or installs them. See [OCR setup](docs/OCR-GUI.md).
 
 Use the optional project-local preview dependency, pinned pypdfium2 5.16.1, for
-PDF rendering. Experimental PDF geometry metadata is available only through the
-explicit qualified Linux-only layout route; Windows intentionally refuses it
-and keeps the native text index. See [PDF layout limits](docs/PDF-LAYOUT-EXPERIMENT.md).
+PDF rendering and explicit selected-page native text maps on Windows.
+**Map PDF page N text** (CLI: map-page ID --page N) records provider text
+rectangles with original canvas coordinates and source provenance, without
+changing indexed native text or OCR. Export maps explicitly with
+--include-geometry; see [PDF page maps](docs/PDF-PAGE-GEOMETRY.md).
+These rectangles are not reconstructed reading order or inferred table cells.
+A complete saved map can also be inspected on its exact original page:
+open **View PDF page N**, enable **Show mapped regions**, select or
+literal-filter visible text rectangles and inspect their text. The
+overlay checks the same rendered snapshot's PDFium crop/rotation
+corner mapping; it never creates new maps or changes search data.
+Experimental structured PDF layout from OpenDataLoader is available only
+through its explicitly selected, qualified Linux route; Windows intentionally
+refuses it and keeps the native text index. See [PDF layout limits](docs/PDF-LAYOUT-EXPERIMENT.md).
+The separate [LiteParse experiment](docs/LITEPARSE-EXPERIMENT.md) is a Windows
+developer-only qualification adapter, not connected to the app. Its
+coordinates and output are not native page maps or rendered overlays.
 Office rendering, region-only OCR, nested archive extraction and page-accurate
 external viewer navigation remain future work. This is an unsigned private
 development preview, not a stable installer.
